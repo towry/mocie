@@ -140,6 +140,7 @@ mod tests {
                 branch_parameter: "RELEASE_ENV".into(),
                 parameters: Vec::new(),
                 created_at_ms: 123,
+                last_used_at_ms: 0,
                 last_build: None,
                 legacy_job_url: None,
             }],
