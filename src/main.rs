@@ -3,17 +3,31 @@ mod jenkins;
 mod model;
 mod store;
 
+use std::borrow::Cow;
+
 use gpui_kit::assets::Assets;
 use gpui_kit::component::{Theme, TitleBar};
 use gpui_kit::*;
 
-fn apply_system_font(cx: &mut App) {
-    // GPUI's system UI font resolves to San Francisco on macOS, Segoe UI on
-    // Windows and the desktop's system font on Linux. It is the native
-    // equivalent of the CSS stack: -apple-system, BlinkMacSystemFont,
-    // "Segoe UI", system-ui, sans-serif.
+/// Bundled IBM Plex Sans (Regular/Medium/SemiBold/Bold, SIL Open Font
+/// License — see fonts/OFL.txt), registered before the first window so
+/// Latin text renders in the same clean sans on every platform instead of
+/// depending on the platform's `.SystemUIFont` mapping being installed —
+/// where that name misses (notably Linux desktops without the mapped
+/// family), text falls through GPUI's fallback stack to whatever face
+/// happens to be first, which reads like a terminal font. Glyphs the
+/// bundled faces lack (CJK) fall back to the system font per glyph.
+fn apply_ui_font(cx: &mut App) {
+    cx.text_system()
+        .add_fonts(vec![
+            Cow::Borrowed(include_bytes!("../fonts/IBMPlexSans-Regular.ttf").as_slice()),
+            Cow::Borrowed(include_bytes!("../fonts/IBMPlexSans-Medium.ttf").as_slice()),
+            Cow::Borrowed(include_bytes!("../fonts/IBMPlexSans-SemiBold.ttf").as_slice()),
+            Cow::Borrowed(include_bytes!("../fonts/IBMPlexSans-Bold.ttf").as_slice()),
+        ])
+        .expect("bundled IBM Plex Sans fonts must register");
     Theme::update(cx, |theme| {
-        theme.font_family = ".SystemUIFont".into();
+        theme.font_family = "IBM Plex Sans".into();
     });
 }
 
@@ -22,7 +36,7 @@ fn main() {
 
     application.run(move |cx| {
         init(cx);
-        apply_system_font(cx);
+        apply_ui_font(cx);
 
         let config_path = store::config_path();
         let loaded = store::load(&config_path);
