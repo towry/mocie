@@ -548,7 +548,18 @@ pub fn trigger(
 
     let crumb = fetch_crumb(&agent, &parsed.origin, &auth);
 
-    let endpoint = format!("{}/buildWithParameters", parsed.url.trim_end_matches('/'));
+    // An empty parameter set must go through /build, not
+    // /buildWithParameters with an empty body: the latter runs
+    // createValue(request) for every definition, and a required
+    // GitParameter without a submitted value throws there (500),
+    // while /build simply applies each definition's default value —
+    // exactly what an empty POST to /build from curl does.
+    let defaults_only = parameters.is_empty();
+    let endpoint = if defaults_only {
+        format!("{}/build", parsed.url.trim_end_matches('/'))
+    } else {
+        format!("{}/buildWithParameters", parsed.url.trim_end_matches('/'))
+    };
     let mut request = agent
         .post(&endpoint)
         .set("Authorization", &auth)
@@ -557,7 +568,12 @@ pub fn trigger(
         request = request.set(field, value);
     }
 
-    let response = request.send_form(parameters).map_err(trigger_error)?;
+    let response = if defaults_only {
+        request.send_bytes(&[])
+    } else {
+        request.send_form(parameters)
+    }
+    .map_err(trigger_error)?;
 
     let location = response
         .header("Location")
@@ -1782,6 +1798,33 @@ mod tests {
             resolved,
             vec![("RELEASE_ENV".to_string(), "origin/main".to_string())]
         );
+    }
+
+    #[test]
+    fn trigger_without_parameters_uses_build_endpoint() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let job_url = format!("{base}/view/team/job/demo");
+
+        let server = MockServer::spawn(
+            listener,
+            vec![
+                MockResponse::json(
+                    200,
+                    r#"{"crumbRequestField":"Jenkins-Crumb","crumb":"abc123"}"#,
+                ),
+                MockResponse::empty(201).header("Location", format!("{base}/queue/item/9/")),
+            ],
+        );
+
+        let queue_url = trigger(&job_url, &[], "alice", "token-123").unwrap();
+        assert_eq!(queue_url, format!("{base}/queue/item/9/"));
+
+        let requests = server.finish();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].method, "POST");
+        assert_eq!(requests[1].path, "/view/team/job/demo/build");
+        assert_eq!(requests[1].body, "");
     }
 
     struct MockServer {
