@@ -18,8 +18,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Action, Anchor, Animation, AnimationElement, AnimationExt as _, AppContext as _, Background,
     ClipboardItem, Context, Div, ElementId, Entity, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, Rems, Render, SharedString, StatefulInteractiveElement as _, Styled,
-    Subscription, Task, Window, div, linear_color_stop, linear_gradient, px, rgb, white,
+    ParentElement as _, Rems, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled, Subscription, Task, Window, div, linear_color_stop, linear_gradient, px, rgb, white,
 };
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
@@ -114,6 +114,9 @@ struct PublishState {
     build_number: Option<u64>,
     build_url: Option<String>,
     started_at: Instant,
+    /// Console output accumulated from progressive log chunks, capped to
+    /// the most recent chunk by [`append_log_text`].
+    log: String,
 }
 
 struct FinishedBuild {
@@ -122,6 +125,31 @@ struct FinishedBuild {
     url: String,
     timestamp_ms: i64,
     duration_ms: Option<u64>,
+    /// Console output drained after the build ended.
+    log: String,
+}
+
+/// Upper bound for the in-memory console log shown in the publish panel;
+/// older output is dropped from the front (the full log stays in Jenkins).
+const MAX_LOG_BYTES: usize = 512 * 1024;
+
+fn append_log_text(existing: &str, chunk: &str) -> String {
+    let mut text = String::with_capacity(existing.len() + chunk.len());
+    text.push_str(existing);
+    text.push_str(chunk);
+    if text.len() > MAX_LOG_BYTES {
+        let mut cut = text.len() - MAX_LOG_BYTES;
+        while !text.is_char_boundary(cut) {
+            cut += 1;
+        }
+        // Start at a line boundary when one is nearby so the view does
+        // not open mid-line.
+        if let Some(newline) = text[cut..].find('\n') {
+            cut += newline + 1;
+        }
+        text.drain(..cut);
+    }
+    text
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,6 +208,7 @@ pub struct MocieApp {
     parameter_task: Option<Task<()>>,
     publish_states: HashMap<String, PublishState>,
     publish_tasks: HashMap<String, Task<()>>,
+    log_scroll_handle: ScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -316,6 +345,7 @@ impl MocieApp {
             parameter_task: None,
             publish_states: HashMap::new(),
             publish_tasks: HashMap::new(),
+            log_scroll_handle: ScrollHandle::new(),
             _subscriptions: subscriptions,
         }
     }
@@ -1047,6 +1077,7 @@ impl MocieApp {
                 build_number: None,
                 build_url: None,
                 started_at: Instant::now(),
+                log: String::new(),
             },
         );
         self.notice = None;
@@ -1123,7 +1154,7 @@ impl MocieApp {
                             );
                         });
                     }
-                    Ok(PollUpdate::Building { number, url }) => {
+                    Ok(PollUpdate::Building { number, url, log }) => {
                         consecutive_errors = 0;
                         let _ = this.update(cx, |this, cx| {
                             this.set_publish_running(
@@ -1134,6 +1165,7 @@ impl MocieApp {
                                 Some(url),
                                 cx,
                             );
+                            this.append_publish_log(&task_id, &log, cx);
                         });
                     }
                     Ok(PollUpdate::Finished {
@@ -1142,6 +1174,7 @@ impl MocieApp {
                         url,
                         timestamp_ms,
                         duration_ms,
+                        log,
                     }) => {
                         let phase = if result == "SUCCESS" {
                             PublishPhase::Success
@@ -1167,6 +1200,7 @@ impl MocieApp {
                                     url,
                                     timestamp_ms,
                                     duration_ms,
+                                    log,
                                 }),
                                 cx,
                             );
@@ -1240,6 +1274,103 @@ impl MocieApp {
         cx.notify();
     }
 
+    fn append_publish_log(&mut self, id: &str, chunk: &str, cx: &mut Context<Self>) {
+        if chunk.is_empty() {
+            return;
+        }
+        // Follow the tail only while the user is already at (or near) the
+        // bottom; scrolling up to read earlier output pauses following.
+        let at_bottom =
+            self.log_scroll_handle.offset().y >= -self.log_scroll_handle.max_offset().y - px(32.);
+        if let Some(state) = self.publish_states.get_mut(id) {
+            state.log = append_log_text(&state.log, chunk);
+        }
+        if at_bottom {
+            self.log_scroll_handle.scroll_to_bottom();
+        }
+        cx.notify();
+    }
+
+    fn set_publish_log(&mut self, id: &str, text: String, cx: &mut Context<Self>) {
+        if let Some(state) = self.publish_states.get_mut(id) {
+            state.log = append_log_text("", &text);
+        }
+        self.log_scroll_handle.scroll_to_bottom();
+        cx.notify();
+    }
+
+    /// Load the last build's complete console log into the publish panel
+    /// (used after an app restart, when no live publish state exists).
+    fn view_last_build_log(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = self.config.project(&id).cloned() else {
+            return;
+        };
+        let Some(last_build) = project.last_build.clone() else {
+            return;
+        };
+        if last_build.url.is_empty() {
+            self.notice = Some(Notice::error("上次构建没有可用的日志地址"));
+            cx.notify();
+            return;
+        }
+        let Some(user) = self.config.user(&project.user_id).cloned() else {
+            self.notice = Some(Notice::error(
+                "这个项目所属的 Jenkins 用户不存在，请编辑项目重新选择用户",
+            ));
+            cx.notify();
+            return;
+        };
+        if !user.is_ready() {
+            self.notice = Some(Notice::error(format!(
+                "用户「{}」缺少 Jenkins 域名或 API Token，补全后才能查看日志",
+                user.display_name()
+            )));
+            cx.notify();
+            return;
+        }
+
+        let phase = if last_build.result == "SUCCESS" {
+            PublishPhase::Success
+        } else {
+            PublishPhase::Failure
+        };
+        self.publish_states.insert(
+            id.clone(),
+            PublishState {
+                phase,
+                message: format!("上次构建 #{} 的日志", last_build.number).into(),
+                build_number: Some(last_build.number),
+                build_url: Some(last_build.url.clone()),
+                started_at: Instant::now(),
+                log: "正在从 Jenkins 拉取日志…".into(),
+            },
+        );
+        cx.notify();
+
+        let username = user.username.clone();
+        let token = user.token.clone();
+        let url = last_build.url.clone();
+        let task_id = id.clone();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(
+                    async move { jenkins::fetch_complete_log(&url, &username, &token) },
+                )
+                .await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(text) => this.set_publish_log(&task_id, text, cx),
+                Err(error) => {
+                    this.set_publish_message(&task_id, format!("日志拉取失败：{error}"), cx);
+                    if let Some(state) = this.publish_states.get_mut(&task_id) {
+                        state.log.clear();
+                    }
+                    cx.notify();
+                }
+            });
+        });
+        self.publish_tasks.insert(id, task);
+    }
+
     fn finish_publish(
         &mut self,
         id: &str,
@@ -1261,8 +1392,13 @@ impl MocieApp {
 
         let mut build_number = previous.as_ref().and_then(|state| state.build_number);
         let mut build_url = previous.as_ref().and_then(|state| state.build_url.clone());
+        let mut log = previous
+            .as_ref()
+            .map(|state| state.log.clone())
+            .unwrap_or_default();
 
         if let Some(finished) = &finished {
+            log = append_log_text(&log, &finished.log);
             build_number = Some(finished.number);
             build_url = Some(finished.url.clone());
             let timestamp_ms = if finished.timestamp_ms > 0 {
@@ -1289,6 +1425,7 @@ impl MocieApp {
                 build_number,
                 build_url,
                 started_at,
+                log,
             },
         );
 
@@ -2710,7 +2847,7 @@ impl MocieApp {
         let mut publish_panel = if let Some(state) = &publish_state {
             publish_panel.child(self.render_publish_state(state, window, cx))
         } else if let Some(last_build) = &project.last_build {
-            publish_panel.child(self.render_last_build(last_build, cx))
+            publish_panel.child(self.render_last_build(last_build, &id, credentials_ready, cx))
         } else {
             publish_panel.child(
                 h_flex()
@@ -2854,8 +2991,13 @@ impl MocieApp {
             );
         }
 
+        let mut root = v_flex().gap_3().child(content);
+        if !state.log.is_empty() {
+            root = root.child(self.render_build_log(&state.log, cx));
+        }
+
         fade_rise_in(
-            content,
+            root,
             SharedString::from(format!(
                 "publish-enter-{:?}-{}",
                 state.phase,
@@ -2868,7 +3010,34 @@ impl MocieApp {
         )
     }
 
-    fn render_last_build(&self, build: &LastBuild, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_build_log(&self, log: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        div()
+            .id("build-log")
+            .track_scroll(&self.log_scroll_handle)
+            .w_full()
+            .max_h(px(340.))
+            .overflow_y_scroll()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.muted.opacity(0.4))
+            .p_3()
+            .child(
+                div()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_xs()
+                    .child(log.to_string()),
+            )
+    }
+
+    fn render_last_build(
+        &self,
+        build: &LastBuild,
+        project_id: &str,
+        can_view_log: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme().clone();
         let (icon, color) = match build.result.as_str() {
             "SUCCESS" => (IconName::CircleCheck, theme.success),
@@ -2923,6 +3092,20 @@ impl MocieApp {
                             )),
                     ),
             );
+
+        if can_view_log {
+            let project_id = project_id.to_string();
+            row = row.child(
+                button("view-last-build-log")
+                    .outline()
+                    .small()
+                    .icon(IconName::FileText)
+                    .label("查看日志")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.view_last_build_log(project_id.clone(), window, cx);
+                    })),
+            );
+        }
 
         if !build.url.is_empty() {
             let url = build.url.clone();

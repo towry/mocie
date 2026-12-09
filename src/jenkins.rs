@@ -1,4 +1,5 @@
 use std::fmt;
+use std::io::Read as _;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -210,6 +211,11 @@ pub struct PollState {
     queue_url: String,
     build_number: Option<u64>,
     build_url: Option<String>,
+    /// Byte offset into the build's console log, as reported by
+    /// `logText/progressiveText` in its `X-Text-Size` header.
+    log_offset: u64,
+    /// Set once Jenkins reports no more log data (`X-More-Data` absent).
+    log_done: bool,
 }
 
 impl PollState {
@@ -218,6 +224,18 @@ impl PollState {
             queue_url: queue_url.into(),
             build_number: None,
             build_url: None,
+            log_offset: 0,
+            log_done: false,
+        }
+    }
+
+    fn for_build(build_url: impl Into<String>) -> Self {
+        Self {
+            queue_url: String::new(),
+            build_number: None,
+            build_url: Some(build_url.into()),
+            log_offset: 0,
+            log_done: false,
         }
     }
 }
@@ -230,6 +248,9 @@ pub enum PollUpdate {
     Building {
         number: u64,
         url: String,
+        /// Console output fetched since the previous poll (empty when the
+        /// log fetch failed transiently or nothing new was written).
+        log: String,
     },
     Finished {
         number: u64,
@@ -237,6 +258,8 @@ pub enum PollUpdate {
         url: String,
         timestamp_ms: i64,
         duration_ms: Option<u64>,
+        /// Remaining console output drained after the build ended.
+        log: String,
     },
 }
 
@@ -435,9 +458,11 @@ pub fn poll_once(state: &mut PollState, username: &str, token: &str) -> ApiResul
             let build_url = format!("{}/", url.trim_end_matches('/'));
             state.build_number = Some(number);
             state.build_url = Some(build_url.clone());
+            let log = poll_log_best_effort(&agent, &auth, state);
             return Ok(PollUpdate::Building {
                 number,
                 url: build_url,
+                log,
             });
         }
 
@@ -478,9 +503,11 @@ pub fn poll_once(state: &mut PollState, username: &str, token: &str) -> ApiResul
         .unwrap_or(false);
 
     if building {
+        let log = poll_log_best_effort(&agent, &auth, state);
         return Ok(PollUpdate::Building {
             number,
             url: build_url,
+            log,
         });
     }
 
@@ -498,13 +525,140 @@ pub fn poll_once(state: &mut PollState, username: &str, token: &str) -> ApiResul
     let timestamp_ms = value.get("timestamp").and_then(Value::as_i64).unwrap_or(0);
     let duration_ms = value.get("duration").and_then(Value::as_u64);
 
+    let log = drain_log_remaining(&agent, &auth, state);
     Ok(PollUpdate::Finished {
         number,
         result,
         url,
         timestamp_ms,
         duration_ms,
+        log,
     })
+}
+
+struct LogChunk {
+    text: String,
+    more_data: bool,
+}
+
+/// Fetch the next chunk of a build's console output via
+/// `logText/progressiveText?start=<offset>`. Advances `state.log_offset`
+/// from the `X-Text-Size` response header (raw log byte offset) and marks
+/// the log done once Jenkins stops sending `X-More-Data: true`.
+fn fetch_log_chunk(agent: &ureq::Agent, auth: &str, state: &mut PollState) -> ApiResult<LogChunk> {
+    let build_url = state
+        .build_url
+        .clone()
+        .ok_or_else(|| ApiError::new("还没有构建地址，无法读取日志"))?;
+    let base = format!("{}/", build_url.trim_end_matches('/'));
+    let endpoint = format!("{}logText/progressiveText?start={}", base, state.log_offset);
+
+    let response = agent
+        .get(&endpoint)
+        .set("Authorization", auth)
+        .set("Accept", "text/plain")
+        .call()
+        .map_err(log_error)?;
+    let more_data = response
+        .header("X-More-Data")
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"));
+    let text_size = response
+        .header("X-Text-Size")
+        .and_then(|value| value.trim().parse::<u64>().ok());
+
+    let mut bytes = Vec::new();
+    response
+        .into_reader()
+        .read_to_end(&mut bytes)
+        .map_err(|error| ApiError::new(format!("读取 Jenkins 日志失败：{error}")))?;
+
+    state.log_offset = text_size
+        .filter(|size| *size >= state.log_offset)
+        .unwrap_or(state.log_offset + bytes.len() as u64);
+    if !more_data {
+        state.log_done = true;
+    }
+    Ok(LogChunk {
+        text: String::from_utf8_lossy(&bytes).into_owned(),
+        more_data,
+    })
+}
+
+/// One best-effort log fetch for a still-running build. A failed fetch
+/// returns no text and leaves the offset untouched, so the next poll
+/// retries the same chunk instead of failing the whole status poll.
+fn poll_log_best_effort(agent: &ureq::Agent, auth: &str, state: &mut PollState) -> String {
+    if state.log_done || state.build_url.is_none() {
+        return String::new();
+    }
+    match fetch_log_chunk(agent, auth, state) {
+        Ok(chunk) => chunk.text,
+        Err(_) => String::new(),
+    }
+}
+
+/// After a build ends, keep fetching until Jenkins reports no more data
+/// so the tail of the log is not lost.
+fn drain_log_remaining(agent: &ureq::Agent, auth: &str, state: &mut PollState) -> String {
+    let mut text = String::new();
+    for _ in 0..16 {
+        if state.log_done {
+            break;
+        }
+        match fetch_log_chunk(agent, auth, state) {
+            Ok(chunk) => {
+                let empty = chunk.text.is_empty();
+                text.push_str(&chunk.text);
+                if !chunk.more_data || empty {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    text
+}
+
+/// Fetch a finished build's complete console log from byte 0. Used to
+/// show the last build's log after the app restarted.
+pub fn fetch_complete_log(build_url: &str, username: &str, token: &str) -> ApiResult<String> {
+    let agent = build_agent();
+    let auth = auth_header(username, token);
+    let mut state = PollState::for_build(build_url);
+    let mut text = String::new();
+    // A completed build normally arrives in one chunk; the iteration and
+    // size caps only guard against a server that keeps claiming more
+    // data without ever finishing.
+    for _ in 0..512 {
+        if state.log_done {
+            break;
+        }
+        let chunk = fetch_log_chunk(&agent, &auth, &mut state)?;
+        text.push_str(&chunk.text);
+        if text.len() >= 16 * 1024 * 1024 {
+            break;
+        }
+    }
+    Ok(text)
+}
+
+fn log_error(error: ureq::Error) -> ApiError {
+    match error {
+        ureq::Error::Status(status, response) => {
+            let snippet = response_snippet(response);
+            let message = match status {
+                401 | 403 => format!(
+                    "Jenkins 拒绝了日志读取（HTTP {status}），请检查用户名和 API Token。{snippet}"
+                ),
+                404 => "Jenkins 找不到这次构建的日志，可能已被清理或构建地址不对。".to_string(),
+                _ => format!("Jenkins 日志读取失败（HTTP {status}）。{snippet}"),
+            };
+            ApiError::new(message)
+        }
+        ureq::Error::Transport(transport) => {
+            ApiError::new(format!("连接 Jenkins 失败：{transport}"))
+        }
+    }
 }
 
 fn build_agent() -> ureq::Agent {
@@ -787,7 +941,11 @@ mod tests {
                 MockResponse::json(200, crumb_body),
                 MockResponse::empty(201).header("Location", format!("{base}/queue/item/42/")),
                 MockResponse::json(200, queue_body),
+                MockResponse::text(200, "line1\n")
+                    .header("X-Text-Size", "6")
+                    .header("X-More-Data", "true"),
                 MockResponse::json(200, build_body),
+                MockResponse::text(200, "line2\n").header("X-Text-Size", "12"),
             ],
         );
 
@@ -806,7 +964,8 @@ mod tests {
             first,
             PollUpdate::Building {
                 number: 7,
-                url: build_url.clone()
+                url: build_url.clone(),
+                log: "line1\n".to_string(),
             }
         );
 
@@ -818,18 +977,20 @@ mod tests {
                 url,
                 timestamp_ms,
                 duration_ms,
+                log,
             } => {
                 assert_eq!(number, 7);
                 assert_eq!(result, "SUCCESS");
                 assert_eq!(url, build_url);
                 assert_eq!(timestamp_ms, 1_700_000_000_000);
                 assert_eq!(duration_ms, Some(45_000));
+                assert_eq!(log, "line2\n");
             }
             other => panic!("expected finished, got {other:?}"),
         }
 
         let requests = server.finish();
-        assert_eq!(requests.len(), 4);
+        assert_eq!(requests.len(), 6);
         assert_eq!(requests[0].method, "GET");
         assert_eq!(requests[0].path, "/crumbIssuer/api/json");
 
@@ -852,7 +1013,86 @@ mod tests {
         );
         assert_eq!(
             requests[3].path,
+            "/view/team/job/demo/7/logText/progressiveText?start=0"
+        );
+        assert_eq!(
+            requests[3].headers.get("authorization"),
+            Some(&expected_auth)
+        );
+        assert_eq!(
+            requests[4].path,
             "/view/team/job/demo/7/api/json?tree=number,building,result,url,timestamp,duration"
+        );
+        assert_eq!(
+            requests[5].path,
+            "/view/team/job/demo/7/logText/progressiveText?start=6"
+        );
+    }
+
+    #[test]
+    fn fetches_complete_log_in_progressive_chunks() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let build_url = format!("{base}/job/demo/9/");
+
+        let server = MockServer::spawn(
+            listener,
+            vec![
+                MockResponse::text(200, "aaaa")
+                    .header("X-Text-Size", "4")
+                    .header("X-More-Data", "true"),
+                MockResponse::text(200, "bbbb").header("X-Text-Size", "8"),
+            ],
+        );
+
+        let log = fetch_complete_log(&build_url, "alice", "token-123").unwrap();
+        assert_eq!(log, "aaaabbbb");
+
+        let requests = server.finish();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0].path,
+            "/job/demo/9/logText/progressiveText?start=0"
+        );
+        assert_eq!(
+            requests[1].path,
+            "/job/demo/9/logText/progressiveText?start=4"
+        );
+    }
+
+    #[test]
+    fn log_fetch_failure_does_not_fail_build_poll() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let build_url = format!("{base}/job/demo/3/");
+        let queue_body = format!(
+            r#"{{"executable":{{"number":3,"url":"{build_url}"}},"why":null,"cancelled":false}}"#
+        );
+
+        let server = MockServer::spawn(
+            listener,
+            vec![
+                MockResponse::json(200, queue_body),
+                MockResponse::empty(500),
+            ],
+        );
+
+        let mut state = PollState::new(format!("{base}/queue/item/1/"));
+        let update = poll_once(&mut state, "alice", "token-123").unwrap();
+        assert_eq!(
+            update,
+            PollUpdate::Building {
+                number: 3,
+                url: build_url,
+                log: String::new(),
+            }
+        );
+
+        let requests = server.finish();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[1].path,
+            "/job/demo/3/logText/progressiveText?start=0"
         );
     }
 
@@ -922,6 +1162,15 @@ mod tests {
                 status,
                 reason: "OK",
                 headers: vec![("Content-Type".into(), "application/json".into())],
+                body: body.into().into_bytes(),
+            }
+        }
+
+        fn text(status: u16, body: impl Into<String>) -> Self {
+            Self {
+                status,
+                reason: "OK",
+                headers: vec![("Content-Type".into(), "text/plain".into())],
                 body: body.into().into_bytes(),
             }
         }
