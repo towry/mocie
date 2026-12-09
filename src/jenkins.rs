@@ -424,7 +424,10 @@ pub fn trigger(
         .map(str::to_string)
         .ok_or_else(|| ApiError::new("Jenkins 接受了请求，但没有返回队列地址，无法跟踪构建状态"))?;
 
-    Ok(resolve_location(&parsed.origin, job_url, &location))
+    Ok(rewrite_origin(
+        &resolve_location(&parsed.origin, job_url, &location),
+        &parsed.origin,
+    ))
 }
 
 pub fn poll_once(state: &mut PollState, username: &str, token: &str) -> ApiResult<PollUpdate> {
@@ -455,7 +458,10 @@ pub fn poll_once(state: &mut PollState, username: &str, token: &str) -> ApiResul
                 .get("url")
                 .and_then(Value::as_str)
                 .ok_or_else(|| ApiError::new("Jenkins 队列没有返回构建地址"))?;
-            let build_url = format!("{}/", url.trim_end_matches('/'));
+            let rewritten = origin_of(&state.queue_url)
+                .map(|origin| rewrite_origin(url, &origin))
+                .unwrap_or_else(|| url.to_string());
+            let build_url = format!("{}/", rewritten.trim_end_matches('/'));
             state.build_number = Some(number);
             state.build_url = Some(build_url.clone());
             let log = poll_log_best_effort(&agent, &auth, state);
@@ -522,6 +528,9 @@ pub fn poll_once(state: &mut PollState, username: &str, token: &str) -> ApiResul
         .and_then(Value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| build_url.clone());
+    let url = origin_of(&build_url)
+        .map(|origin| rewrite_origin(&url, &origin))
+        .unwrap_or(url);
     let timestamp_ms = value.get("timestamp").and_then(Value::as_i64).unwrap_or(0);
     let duration_ms = value.get("duration").and_then(Value::as_u64);
 
@@ -893,6 +902,37 @@ fn strip_html(input: &str) -> String {
         }
     }
     output
+}
+
+fn origin_of(url: &str) -> Option<String> {
+    Url::parse(url)
+        .ok()
+        .map(|parsed| parsed.origin().ascii_serialization())
+}
+
+/// Point a Jenkins-returned URL back at the origin the user configured.
+///
+/// Behind a reverse proxy, the queue `Location` and the `executable.url`
+/// in API responses often carry Jenkins' internal scheme/host (its
+/// configured root URL), which differs from the address the user
+/// configured and successfully triggered the build through. Following
+/// those links as-is can drop the Authorization header (cross-host
+/// redirect) or land on a virtual host that treats the request as
+/// anonymous, surfacing as a bare 403 "Authentication required" on
+/// status polls while triggering worked. The configured origin is the
+/// one that demonstrably works, so keep only the returned path.
+fn rewrite_origin(url: &str, origin: &str) -> String {
+    let (Ok(mut parsed), Ok(origin_parsed)) = (Url::parse(url), Url::parse(origin)) else {
+        return url.to_string();
+    };
+    let Some(host) = origin_parsed.host_str() else {
+        return url.to_string();
+    };
+    if parsed.set_scheme(origin_parsed.scheme()).is_err() || parsed.set_host(Some(host)).is_err() {
+        return url.to_string();
+    }
+    let _ = parsed.set_port(origin_parsed.port());
+    parsed.to_string()
 }
 
 fn resolve_location(origin: &str, job_url: &str, location: &str) -> String {
@@ -1292,6 +1332,93 @@ mod tests {
         assert!(message.contains("alice"), "{message}");
 
         server.finish();
+    }
+
+    #[test]
+    fn rewrite_origin_replaces_scheme_host_and_port() {
+        assert_eq!(
+            rewrite_origin(
+                "http://10.0.0.5:8080/queue/item/42/",
+                "https://ci.example.com"
+            ),
+            "https://ci.example.com/queue/item/42/"
+        );
+        assert_eq!(
+            rewrite_origin(
+                "https://ci.example.com:8443/job/x/7/",
+                "https://ci.example.com"
+            ),
+            "https://ci.example.com/job/x/7/"
+        );
+        assert_eq!(
+            rewrite_origin("http://10.0.0.5/job/x/", "https://ci.example.com:8443"),
+            "https://ci.example.com:8443/job/x/"
+        );
+        assert_eq!(
+            rewrite_origin("https://ci.example.com/job/x/", "https://ci.example.com"),
+            "https://ci.example.com/job/x/"
+        );
+        assert_eq!(
+            rewrite_origin("not a url", "https://ci.example.com"),
+            "not a url"
+        );
+    }
+
+    #[test]
+    fn trigger_rewrites_internal_queue_location_to_configured_origin() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let job_url = format!("{base}/view/team/job/demo");
+
+        let server = MockServer::spawn(
+            listener,
+            vec![
+                MockResponse::json(
+                    200,
+                    r#"{"crumbRequestField":"Jenkins-Crumb","crumb":"abc123"}"#,
+                ),
+                MockResponse::empty(201).header("Location", "http://10.9.9.9:8080/queue/item/5/"),
+            ],
+        );
+
+        let queue_url = trigger(&job_url, &[], "alice", "token-123").unwrap();
+        assert_eq!(queue_url, format!("{base}/queue/item/5/"));
+
+        let requests = server.finish();
+        assert_eq!(requests.len(), 2);
+    }
+
+    #[test]
+    fn poll_rewrites_executable_url_to_queue_origin() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let queue_body = r#"{"executable":{"number":7,"url":"http://10.9.9.9:8080/job/demo/7/"},"why":null,"cancelled":false}"#;
+
+        let server = MockServer::spawn(
+            listener,
+            vec![
+                MockResponse::json(200, queue_body),
+                MockResponse::text(200, "hi\n").header("X-Text-Size", "3"),
+            ],
+        );
+
+        let mut state = PollState::new(format!("{base}/queue/item/3/"));
+        let update = poll_once(&mut state, "alice", "token-123").unwrap();
+        assert_eq!(
+            update,
+            PollUpdate::Building {
+                number: 7,
+                url: format!("{base}/job/demo/7/"),
+                log: "hi\n".to_string(),
+            }
+        );
+
+        let requests = server.finish();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[1].path,
+            "/job/demo/7/logText/progressiveText?start=0"
+        );
     }
 
     struct MockServer {
