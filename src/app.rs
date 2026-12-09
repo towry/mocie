@@ -192,6 +192,8 @@ pub struct MocieApp {
     form_error: Option<SharedString>,
     user_form_error: Option<SharedString>,
     import_error: Option<SharedString>,
+    param_edit_target: Option<(String, String)>,
+    param_edit_error: Option<SharedString>,
 
     user_username_input: Entity<InputState>,
     user_nickname_input: Entity<InputState>,
@@ -201,6 +203,7 @@ pub struct MocieApp {
     project_name_input: Entity<InputState>,
     branch_input: Entity<InputState>,
     import_input: Entity<TextareaState>,
+    param_edit_input: Entity<InputState>,
     user_color: String,
 
     auto_project_name: bool,
@@ -258,6 +261,8 @@ impl MocieApp {
                 .rows(10)
                 .placeholder("粘贴同事导出的配置 JSON（Token 为空）")
         });
+        let param_edit_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入新的参数值"));
 
         let mut subscriptions = Vec::new();
 
@@ -331,6 +336,8 @@ impl MocieApp {
             form_error: None,
             user_form_error: None,
             import_error: None,
+            param_edit_target: None,
+            param_edit_error: None,
             user_username_input,
             user_nickname_input,
             user_domain_input,
@@ -339,6 +346,7 @@ impl MocieApp {
             project_name_input,
             branch_input,
             import_input,
+            param_edit_input,
             user_color,
             auto_project_name: true,
             draft_parameters: Vec::new(),
@@ -1299,6 +1307,120 @@ impl MocieApp {
         }
         self.log_scroll_handle.scroll_to_bottom();
         cx.notify();
+    }
+
+    /// Edit a no-choices parameter value in place from the detail page.
+    /// Choice parameters already switch inline via their dropdown; text
+    /// parameters (e.g. a Git branch parameter whose plugin version
+    /// exposes no value list) were previously read-only here and could
+    /// only be changed by entering the project form.
+    fn open_edit_parameter(
+        &mut self,
+        project_id: String,
+        param_name: String,
+        current_value: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.param_edit_target = Some((project_id, param_name.clone()));
+        self.param_edit_error = None;
+        self.param_edit_input
+            .update(cx, |state, cx| state.set_value(current_value, window, cx));
+
+        let app = cx.entity();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let input = app.read(cx).param_edit_input.clone();
+            let error = app.read(cx).param_edit_error.clone();
+            let theme = cx.theme().clone();
+            let param_name = param_name.clone();
+            dialog
+                .title("编辑参数值")
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child(format!(
+                                    "参数 {param_name} 的新值，保存后立即用于下一次发布。"
+                                )),
+                        )
+                        .child(Input::new(&input))
+                        .when_some(error, |this, error| {
+                            this.child(div().text_sm().text_color(theme.danger).child(error))
+                        }),
+                )
+                .footer({
+                    let app = app.clone();
+                    h_flex()
+                        .w_full()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            button("cancel-param-edit")
+                                .label("取消")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            button("confirm-param-edit")
+                                .primary()
+                                .label("保存")
+                                .on_click(move |_, window, cx| {
+                                    let saved =
+                                        app.update(cx, |this, cx| this.save_edited_parameter(cx));
+                                    if saved {
+                                        window.close_dialog(cx);
+                                    }
+                                }),
+                        )
+                })
+        });
+    }
+
+    fn save_edited_parameter(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((project_id, param_name)) = self.param_edit_target.clone() else {
+            return false;
+        };
+        let value = self.param_edit_input.read(cx).value().trim().to_string();
+        if value.is_empty() {
+            self.param_edit_error = Some("参数值不能为空。".into());
+            cx.notify();
+            return false;
+        }
+
+        let mut saved = false;
+        if let Some(project) = self.config.project_mut(&project_id) {
+            if let Some(parameter) = project
+                .parameters
+                .iter_mut()
+                .find(|parameter| parameter.name == param_name)
+            {
+                parameter.value = value.clone();
+                saved = true;
+            }
+            if saved && project.branch_parameter == param_name {
+                project.branch = value.clone();
+            }
+        }
+        if !saved {
+            self.param_edit_error = Some("这个参数已不存在，请关闭后重试。".into());
+            cx.notify();
+            return false;
+        }
+        if let Err(error) = store::save(&self.config_path, &self.config) {
+            self.param_edit_error = Some(format!("保存失败：{error}").into());
+            cx.notify();
+            return false;
+        }
+
+        self.param_edit_target = None;
+        self.param_edit_error = None;
+        self.notice = Some(Notice::success(format!(
+            "参数「{param_name}」已更新为「{value}」"
+        )));
+        cx.notify();
+        true
     }
 
     /// Load the last build's complete console log into the publish panel
@@ -2776,13 +2898,47 @@ impl MocieApp {
                                 .child(parameter.name.clone()),
                         )
                         .child(if parameter.choices.is_empty() {
-                            div()
+                            let project_id = project.id.clone();
+                            let parameter_name = parameter.name.clone();
+                            let current_value = parameter.value.clone();
+                            h_flex()
+                                .id(SharedString::from(format!(
+                                    "detail-param-text-{}-{}",
+                                    project.id, parameter.name
+                                )))
                                 .flex_1()
                                 .min_w_0()
-                                .text_sm()
-                                .font_semibold()
-                                .text_ellipsis()
-                                .child(parameter.value.clone())
+                                .items_center()
+                                .gap_2()
+                                .rounded_md()
+                                .px_1()
+                                .cursor_pointer()
+                                .hover(|this| this.bg(theme.secondary.opacity(0.6)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_edit_parameter(
+                                        project_id.clone(),
+                                        parameter_name.clone(),
+                                        current_value.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .text_ellipsis()
+                                        .child(parameter.value.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("点击修改"),
+                                )
                                 .into_any_element()
                         } else {
                             let choices = parameter.choices.clone();
