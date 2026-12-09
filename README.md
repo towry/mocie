@@ -41,6 +41,10 @@ cargo run
 cargo run --release
 ```
 
+## 打包发布
+
+推送 `v*` 格式的 tag（例如 `v0.1.0`）会触发 GitHub Actions 构建 macOS 双架构包（`aarch64-apple-darwin` 与 `x86_64-apple-darwin`），产物是未签名、未公证的 `Mocie.app` 压缩包，并附到对应的 GitHub Release；也可在 Actions 页手动触发一次构建验证流程（只生成 artifact，不发 Release）。未签名应用首次打开时，请在 Finder 里右键选择「打开」。
+
 ## 配置位置
 
 - macOS：`~/Library/Application Support/mocie/config.json`
