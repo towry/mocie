@@ -54,6 +54,10 @@ pub struct Project {
     /// Every parameter value used when triggering this project.
     pub parameters: Vec<ProjectParameter>,
     pub created_at_ms: i64,
+    /// Last publish trigger or parameter change, for recency sorting.
+    /// 0 in configs written before this was recorded.
+    #[serde(default)]
+    pub last_used_at_ms: i64,
     pub last_build: Option<LastBuild>,
     /// Legacy full URL from schema version 1.
     #[serde(rename = "job_url", default, skip_serializing_if = "Option::is_none")]
@@ -103,6 +107,7 @@ impl Default for Project {
             branch_parameter: "RELEASE_ENV".to_string(),
             parameters: Vec::new(),
             created_at_ms: 0,
+            last_used_at_ms: 0,
             last_build: None,
             legacy_job_url: None,
         }
@@ -151,6 +156,20 @@ impl JenkinsUser {
                 .trim_start_matches("http://")
                 .to_string()
         }
+    }
+}
+
+impl Project {
+    /// Most recent activity timestamp: last publish/parameter change,
+    /// last build result, or creation time, whichever is newest.
+    pub fn recency_ms(&self) -> i64 {
+        self.last_used_at_ms
+            .max(
+                self.last_build
+                    .as_ref()
+                    .map_or(0, |build| build.timestamp_ms),
+            )
+            .max(self.created_at_ms)
     }
 }
 
@@ -327,6 +346,24 @@ impl Config {
             .iter()
             .filter(|project| project.user_id == user_id)
             .count()
+    }
+
+    /// Projects of one user, most recently active first (see
+    /// [`Project::recency_ms`]); ties break toward newer creation,
+    /// then name, so ordering is stable across runs.
+    pub fn sorted_projects_for_user(&self, user_id: &str) -> Vec<&Project> {
+        let mut projects: Vec<&Project> = self
+            .projects
+            .iter()
+            .filter(|project| project.user_id == user_id)
+            .collect();
+        projects.sort_by(|a, b| {
+            b.recency_ms()
+                .cmp(&a.recency_ms())
+                .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        projects
     }
 
     pub fn next_user_color(&self) -> String {
@@ -758,5 +795,72 @@ mod tests {
         assert_eq!(config.users.len(), 2);
         assert_eq!(config.projects.len(), 1);
         assert_eq!(config.users[0].token, "alice-secret-token");
+    }
+
+    #[test]
+    fn sorted_projects_put_recent_activity_first() {
+        let config = Config {
+            users: vec![JenkinsUser {
+                id: "u1".into(),
+                username: "alice".into(),
+                domain: "https://one.example.com".into(),
+                ..Default::default()
+            }],
+            projects: vec![
+                Project {
+                    id: "old-build".into(),
+                    user_id: "u1".into(),
+                    name: "b".into(),
+                    created_at_ms: 100,
+                    last_build: Some(LastBuild {
+                        timestamp_ms: 2800,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                Project {
+                    id: "just-operated".into(),
+                    user_id: "u1".into(),
+                    name: "a".into(),
+                    created_at_ms: 200,
+                    last_used_at_ms: 3000,
+                    ..Default::default()
+                },
+                Project {
+                    id: "just-created".into(),
+                    user_id: "u1".into(),
+                    name: "c".into(),
+                    created_at_ms: 2500,
+                    ..Default::default()
+                },
+                Project {
+                    id: "ancient".into(),
+                    user_id: "u1".into(),
+                    name: "d".into(),
+                    created_at_ms: 50,
+                    ..Default::default()
+                },
+                Project {
+                    id: "other-user".into(),
+                    user_id: "u2".into(),
+                    name: "e".into(),
+                    created_at_ms: 9999,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let sorted = config.sorted_projects_for_user("u1");
+        let ids: Vec<&str> = sorted.iter().map(|project| project.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["just-operated", "old-build", "just-created", "ancient"]
+        );
+
+        // Projects from older configs (no last_used) fall back to their
+        // last build or creation time.
+        assert_eq!(config.project("ancient").unwrap().recency_ms(), 50);
+        assert_eq!(config.project("old-build").unwrap().recency_ms(), 2800);
     }
 }

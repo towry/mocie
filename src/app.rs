@@ -499,6 +499,7 @@ impl MocieApp {
         {
             parameter.value = value.clone();
         }
+        project.last_used_at_ms = now_ms();
         if project.branch_parameter == name {
             project.branch = value;
         }
@@ -743,6 +744,7 @@ impl MocieApp {
                 project.branch = branch;
                 project.branch_parameter = branch_parameter;
                 project.parameters = parameters;
+                project.last_used_at_ms = now_ms();
                 saved_label = format!("已更新项目「{name}」");
                 self.selected_project_id = Some(id.clone());
             } else {
@@ -761,6 +763,7 @@ impl MocieApp {
                 branch_parameter,
                 parameters,
                 created_at_ms: now_ms(),
+                last_used_at_ms: now_ms(),
                 last_build: None,
                 legacy_job_url: None,
             });
@@ -1091,6 +1094,9 @@ impl MocieApp {
             },
         );
         self.notice = None;
+        if let Some(project) = self.config.project_mut(&id) {
+            project.last_used_at_ms = now_ms();
+        }
         cx.notify();
 
         let task = cx.spawn_in(window, async move |this, cx| {
@@ -1398,6 +1404,9 @@ impl MocieApp {
             {
                 parameter.value = value.clone();
                 saved = true;
+            }
+            if saved {
+                project.last_used_at_ms = now_ms();
             }
             if saved && project.branch_parameter == param_name {
                 project.branch = value.clone();
@@ -1963,12 +1972,7 @@ impl MocieApp {
             .min_h_0()
             .gap_2()
             .overflow_y_scroll();
-        let projects = self
-            .config
-            .projects
-            .iter()
-            .filter(|project| project.user_id == active_user.id)
-            .collect::<Vec<_>>();
+        let projects = self.config.sorted_projects_for_user(&active_user.id);
 
         if projects.is_empty() {
             list = list.child(
@@ -2388,12 +2392,7 @@ impl MocieApp {
 
         let mut list = v_flex().w_full().gap_3();
         let mut count = 0;
-        for project in self
-            .config
-            .projects
-            .iter()
-            .filter(|project| project.user_id == active_user.id)
-        {
+        for project in self.config.sorted_projects_for_user(&active_user.id) {
             count += 1;
             list = list.child(self.render_project_row(project, &active_user, compact, cx));
         }
