@@ -1,0 +1,27 @@
+[package]
+name = "mocie"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "A small Jenkins release companion built with GPUI Kit"
+license = "MIT"
+
+[dependencies]
+base64 = "0.22"
+dirs = "6"
+gpui-kit = "0.13.0"
+percent-encoding = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2.12", features = ["json"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[profile.dev.package]
+gpui-pre = { opt-level = 3 }
+gpui-component = { opt-level = 3 }
+gpui-kit = { opt-level = 3 }
+gpui-kit-assets = { opt-level = 3 }
+gpui-pre-platform = { opt-level = 3 }
+taffy = { opt-level = 3 }
+ttf-parser = { opt-level = 3 }

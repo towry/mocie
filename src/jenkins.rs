@@ -1,0 +1,986 @@
+use std::fmt;
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use percent_encoding::percent_decode_str;
+use serde_json::Value;
+use url::Url;
+
+#[derive(Clone, Debug)]
+pub struct ParsedJob {
+    /// Jenkins origin without a trailing slash, e.g. `https://jenkins.example.com`.
+    pub origin: String,
+    /// The normalized job address, ending at the leaf `/job/<name>`.
+    pub url: String,
+    /// The path part of the address, beginning with `/`.
+    pub path: String,
+    /// The leaf job name, percent-decoded.
+    pub name: String,
+}
+
+/// Accepts a browser address and keeps only the part Jenkins needs for API calls.
+///
+/// Examples that all normalize to `https://host/view/team/job/web`:
+/// - `https://host/view/team/job/web/`
+/// - `https://host/view/team/job/web/build?delay=0`
+/// - `https://host/view/team/job/web/configure`
+pub fn parse_job_url(raw: &str) -> Result<ParsedJob, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请输入 Job 连接".to_string());
+    }
+
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+
+    let url = Url::parse(&candidate).map_err(|_| "Job 连接不是有效的网址".to_string())?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("Job 连接必须以 http:// 或 https:// 开头".to_string());
+    }
+    if url.host_str().is_none() {
+        return Err("Job 连接缺少域名".to_string());
+    }
+
+    let segments: Vec<&str> = url
+        .path_segments()
+        .map(|segments| segments.collect())
+        .unwrap_or_default();
+    let job_index = segments
+        .iter()
+        .rposition(|segment| *segment == "job")
+        .ok_or_else(|| "Job 连接里没有 /job/<project> 片段".to_string())?;
+
+    let Some(leaf) = segments.get(job_index + 1) else {
+        return Err("Job 连接缺少项目名称".to_string());
+    };
+    if leaf.is_empty() {
+        return Err("Job 连接缺少项目名称".to_string());
+    }
+
+    let mut kept: Vec<&str> = segments[..=job_index + 1]
+        .iter()
+        .copied()
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    kept.retain(|segment| *segment != "." && *segment != "..");
+
+    let origin = url.origin().ascii_serialization();
+    let path = format!("/{}", kept.join("/"));
+    let name = percent_decode_str(leaf)
+        .decode_utf8_lossy()
+        .trim()
+        .to_string();
+
+    Ok(ParsedJob {
+        origin: origin.trim_end_matches('/').to_string(),
+        url: format!("{origin}{path}"),
+        path,
+        name: if name.is_empty() {
+            "未命名项目".to_string()
+        } else {
+            name
+        },
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedProject {
+    pub path: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchedJobParameter {
+    pub name: String,
+    pub parameter_type: String,
+    pub default_value: String,
+    pub choices: Vec<String>,
+    pub is_git: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobParameters {
+    pub parameters: Vec<FetchedJobParameter>,
+    /// The parameter that represents a branch/tag, when the job defines one.
+    pub branch_parameter: Option<String>,
+}
+
+/// Normalize a Jenkins base address to an origin such as `https://jenkins.example.com`.
+pub fn normalize_domain(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请输入 Jenkins 域名".to_string());
+    }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+    let url = Url::parse(&candidate).map_err(|_| "Jenkins 域名不是有效的网址".to_string())?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("Jenkins 域名必须以 http:// 或 https:// 开头".to_string());
+    }
+    if url.host_str().is_none() {
+        return Err("Jenkins 域名缺少主机名".to_string());
+    }
+    if url.path() != "/" && !url.path().is_empty() {
+        return Err("Jenkins 域名只需要填 https://host，不要带路径".to_string());
+    }
+    Ok(url
+        .origin()
+        .ascii_serialization()
+        .trim_end_matches('/')
+        .to_string())
+}
+
+/// Parse what a user pastes into the project form against the selected user's domain.
+///
+/// Accepts a full browser URL, a Jenkins path such as `/view/team/job/app`, or a
+/// bare job name such as `app`.
+pub fn parse_project_job(raw: &str, domain: &str) -> Result<ParsedProject, String> {
+    let domain = normalize_domain(domain)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请输入 Job 连接".to_string());
+    }
+
+    let candidate = if trimmed.starts_with('/') {
+        format!("{domain}{trimmed}")
+    } else if trimmed.contains("://") {
+        trimmed.to_string()
+    } else if trimmed.starts_with("job/")
+        || trimmed.starts_with("view/")
+        || trimmed.contains("/job/")
+    {
+        format!("{domain}/{}", trimmed.trim_start_matches('/'))
+    } else {
+        let with_scheme = format!("https://{trimmed}");
+        if let Ok(url) = Url::parse(&with_scheme)
+            && url.host_str().is_some()
+            && url.path().contains("/job/")
+        {
+            with_scheme
+        } else {
+            format!("{domain}/job/{trimmed}")
+        }
+    };
+
+    let parsed = parse_job_url(&candidate)?;
+    if parsed.origin != domain {
+        return Err(format!(
+            "这个 Job 的地址属于 {}，不是所选用户的域名 {}",
+            parsed.origin, domain
+        ));
+    }
+    Ok(ParsedProject {
+        path: parsed.path,
+        name: parsed.name,
+    })
+}
+
+#[derive(Debug)]
+pub struct ApiError {
+    detail: String,
+}
+
+impl ApiError {
+    fn new(detail: impl Into<String>) -> Self {
+        Self {
+            detail: detail.into(),
+        }
+    }
+}
+
+impl fmt::Display for ApiError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}", self.detail)
+    }
+}
+
+impl std::error::Error for ApiError {}
+
+pub type ApiResult<T> = Result<T, ApiError>;
+
+#[derive(Clone, Debug, Default)]
+pub struct PollState {
+    queue_url: String,
+    build_number: Option<u64>,
+    build_url: Option<String>,
+}
+
+impl PollState {
+    pub fn new(queue_url: impl Into<String>) -> Self {
+        Self {
+            queue_url: queue_url.into(),
+            build_number: None,
+            build_url: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PollUpdate {
+    Queued {
+        reason: String,
+    },
+    Building {
+        number: u64,
+        url: String,
+    },
+    Finished {
+        number: u64,
+        result: String,
+        url: String,
+        timestamp_ms: i64,
+        duration_ms: Option<u64>,
+    },
+}
+
+/// Read the parameter definitions of a Jenkins job, including Git Parameter branches.
+pub fn fetch_job_parameters(
+    job_url: &str,
+    username: &str,
+    token: &str,
+) -> ApiResult<JobParameters> {
+    let parsed =
+        parse_job_url(job_url).map_err(|error| ApiError::new(format!("Job 连接无效：{error}")))?;
+    let endpoint = format!(
+        "{}/api/json?tree=property%5BparameterDefinitions%5Bname,type,defaultParameterValue%5Bvalue%5D,choices,allValueItems%5Bvalues%5Bname,value%5D%5D%5D%5D",
+        parsed.url.trim_end_matches('/')
+    );
+    let agent = build_agent();
+    let auth = auth_header(username, token);
+    let value = get_json(&agent, &endpoint, &auth)?;
+
+    let mut parameters = Vec::new();
+    if let Some(definitions) =
+        value
+            .get("property")
+            .and_then(Value::as_array)
+            .and_then(|properties| {
+                properties.iter().find_map(|property| {
+                    property
+                        .get("parameterDefinitions")
+                        .and_then(Value::as_array)
+                })
+            })
+    {
+        for definition in definitions {
+            let Some(name) = definition.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let parameter_type = definition
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("ParameterDefinition")
+                .to_string();
+            let class_name = definition
+                .get("_class")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let is_git =
+                parameter_type.contains("GitParameter") || class_name.contains("GitParameter");
+            let default_value = definition
+                .get("defaultParameterValue")
+                .and_then(|value| value.get("value"))
+                .and_then(value_as_string)
+                .unwrap_or_default();
+            let mut choices = if is_git {
+                definition
+                    .get("allValueItems")
+                    .and_then(|items| items.get("values"))
+                    .and_then(Value::as_array)
+                    .map(|values| {
+                        values
+                            .iter()
+                            .filter_map(|value| {
+                                value
+                                    .get("value")
+                                    .and_then(Value::as_str)
+                                    .or_else(|| value.get("name").and_then(Value::as_str))
+                                    .map(str::to_string)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                definition
+                    .get("choices")
+                    .and_then(Value::as_array)
+                    .map(|choices| {
+                        choices
+                            .iter()
+                            .filter_map(value_as_string)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            };
+            if parameter_type.contains("BooleanParameter") && choices.is_empty() {
+                choices = vec!["true".to_string(), "false".to_string()];
+            }
+            parameters.push(FetchedJobParameter {
+                name: name.to_string(),
+                parameter_type,
+                default_value,
+                choices,
+                is_git,
+            });
+        }
+    }
+
+    let branch_parameter = detect_branch_parameter(&parameters);
+    Ok(JobParameters {
+        parameters,
+        branch_parameter,
+    })
+}
+
+fn detect_branch_parameter(parameters: &[FetchedJobParameter]) -> Option<String> {
+    parameters
+        .iter()
+        .find(|parameter| parameter.is_git)
+        .map(|parameter| parameter.name.clone())
+        .or_else(|| {
+            parameters
+                .iter()
+                .find(|parameter| {
+                    matches!(
+                        parameter.name.as_str(),
+                        "RELEASE_ENV" | "BRANCH" | "GIT_BRANCH" | "TAG" | "VERSION"
+                    )
+                })
+                .map(|parameter| parameter.name.clone())
+        })
+        .or_else(|| {
+            parameters
+                .iter()
+                .find(|parameter| parameter.name.to_ascii_lowercase().contains("branch"))
+                .map(|parameter| parameter.name.clone())
+        })
+}
+
+fn value_as_string(value: &Value) -> Option<String> {
+    match value {
+        Value::String(value) => Some(value.clone()),
+        Value::Bool(value) => Some(value.to_string()),
+        Value::Number(value) => Some(value.to_string()),
+        _ => None,
+    }
+}
+
+pub fn trigger(
+    job_url: &str,
+    parameters: &[(&str, &str)],
+    username: &str,
+    token: &str,
+) -> ApiResult<String> {
+    let parsed =
+        parse_job_url(job_url).map_err(|error| ApiError::new(format!("Job 连接无效：{error}")))?;
+    let agent = build_agent();
+    let auth = auth_header(username, token);
+
+    let crumb = fetch_crumb(&agent, &parsed.origin, &auth);
+
+    let endpoint = format!("{}/buildWithParameters", parsed.url.trim_end_matches('/'));
+    let mut request = agent
+        .post(&endpoint)
+        .set("Authorization", &auth)
+        .set("Accept", "application/json");
+    if let Some((field, value)) = &crumb {
+        request = request.set(field, value);
+    }
+
+    let response = request.send_form(parameters).map_err(trigger_error)?;
+
+    let location = response
+        .header("Location")
+        .map(str::to_string)
+        .ok_or_else(|| ApiError::new("Jenkins 接受了请求，但没有返回队列地址，无法跟踪构建状态"))?;
+
+    Ok(resolve_location(&parsed.origin, job_url, &location))
+}
+
+pub fn poll_once(state: &mut PollState, username: &str, token: &str) -> ApiResult<PollUpdate> {
+    let agent = build_agent();
+    let auth = auth_header(username, token);
+
+    if state.build_url.is_none() {
+        let queue_endpoint = format!(
+            "{}/api/json?tree=executable%5Bnumber,url%5D,why,cancelled,blocked,stuck",
+            state.queue_url.trim_end_matches('/')
+        );
+        let value = get_json(&agent, &queue_endpoint, &auth)?;
+
+        if value
+            .get("cancelled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return Err(ApiError::new("构建在 Jenkins 队列中被取消"));
+        }
+
+        if let Some(executable) = value.get("executable").filter(|value| value.is_object()) {
+            let number = executable
+                .get("number")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| ApiError::new("Jenkins 队列没有返回构建编号"))?;
+            let url = executable
+                .get("url")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ApiError::new("Jenkins 队列没有返回构建地址"))?;
+            let build_url = format!("{}/", url.trim_end_matches('/'));
+            state.build_number = Some(number);
+            state.build_url = Some(build_url.clone());
+            return Ok(PollUpdate::Building {
+                number,
+                url: build_url,
+            });
+        }
+
+        let mut reason = value
+            .get("why")
+            .and_then(Value::as_str)
+            .filter(|reason| !reason.trim().is_empty())
+            .unwrap_or("等待 Jenkins 分配执行器")
+            .to_string();
+        if value
+            .get("blocked")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            reason.push_str("（被上游任务阻塞）");
+        }
+        if value.get("stuck").and_then(Value::as_bool).unwrap_or(false) {
+            reason.push_str("（队列可能卡住）");
+        }
+        return Ok(PollUpdate::Queued { reason });
+    }
+
+    let build_url = state.build_url.clone().expect("build_url is checked above");
+    let build_endpoint = format!(
+        "{}api/json?tree=number,building,result,url,timestamp,duration",
+        build_url
+    );
+    let value = get_json(&agent, &build_endpoint, &auth)?;
+
+    let number = value
+        .get("number")
+        .and_then(Value::as_u64)
+        .or(state.build_number)
+        .ok_or_else(|| ApiError::new("Jenkins 没有返回构建编号"))?;
+    let building = value
+        .get("building")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    if building {
+        return Ok(PollUpdate::Building {
+            number,
+            url: build_url,
+        });
+    }
+
+    let result = value
+        .get("result")
+        .and_then(Value::as_str)
+        .filter(|result| !result.trim().is_empty())
+        .ok_or_else(|| ApiError::new("Jenkins 构建已结束，但没有返回结果"))?
+        .to_string();
+    let url = value
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| build_url.clone());
+    let timestamp_ms = value.get("timestamp").and_then(Value::as_i64).unwrap_or(0);
+    let duration_ms = value.get("duration").and_then(Value::as_u64);
+
+    Ok(PollUpdate::Finished {
+        number,
+        result,
+        url,
+        timestamp_ms,
+        duration_ms,
+    })
+}
+
+fn build_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(30))
+        .timeout_write(Duration::from_secs(30))
+        .user_agent(concat!("Mocie/", env!("CARGO_PKG_VERSION")))
+        .build()
+}
+
+fn auth_header(username: &str, token: &str) -> String {
+    format!(
+        "Basic {}",
+        BASE64.encode(format!("{}:{}", username.trim(), token.trim()))
+    )
+}
+
+fn fetch_crumb(agent: &ureq::Agent, origin: &str, auth: &str) -> Option<(String, String)> {
+    let endpoint = format!("{origin}/crumbIssuer/api/json");
+    let response = agent
+        .get(&endpoint)
+        .set("Authorization", auth)
+        .set("Accept", "application/json")
+        .call()
+        .ok()?;
+    let value = response.into_json::<Value>().ok()?;
+    let field = value.get("crumbRequestField")?.as_str()?.to_string();
+    let crumb = value.get("crumb")?.as_str()?.to_string();
+    if field.is_empty() || crumb.is_empty() {
+        None
+    } else {
+        Some((field, crumb))
+    }
+}
+
+fn get_json(agent: &ureq::Agent, endpoint: &str, auth: &str) -> ApiResult<Value> {
+    let response = agent
+        .get(endpoint)
+        .set("Authorization", auth)
+        .set("Accept", "application/json")
+        .call()
+        .map_err(request_error)?;
+    response
+        .into_json::<Value>()
+        .map_err(|error| ApiError::new(format!("Jenkins 返回的数据无法解析：{error}")))
+}
+
+fn trigger_error(error: ureq::Error) -> ApiError {
+    match error {
+        ureq::Error::Status(status, response) => {
+            let snippet = response_snippet(response);
+            let message = match status {
+                401 => "Jenkins 认证失败（HTTP 401），请检查用户名和 API Token。".to_string(),
+                403 => "Jenkins 拒绝了构建请求（HTTP 403），请确认该用户有构建权限、Token 有效且 CSRF 配置允许 API 调用。".to_string(),
+                404 => "找不到这个 Jenkins Job（HTTP 404），请检查 Job 连接。".to_string(),
+                _ => format!("Jenkins 返回 HTTP {status}。{snippet}"),
+            };
+            ApiError::new(message)
+        }
+        ureq::Error::Transport(transport) => ApiError::new(format!(
+            "连接 Jenkins 失败：{transport}。请检查网络、域名和证书。"
+        )),
+    }
+}
+
+fn request_error(error: ureq::Error) -> ApiError {
+    match error {
+        ureq::Error::Status(status, response) => {
+            let snippet = response_snippet(response);
+            let message = match status {
+                401 | 403 => format!(
+                    "Jenkins 拒绝了状态查询（HTTP {status}），请检查用户名和 API Token。{snippet}"
+                ),
+                404 => "Jenkins 找不到队列或构建信息，可能已被清理；请到 Jenkins 查看结果。"
+                    .to_string(),
+                _ => format!("Jenkins 状态查询失败（HTTP {status}）。{snippet}"),
+            };
+            ApiError::new(message)
+        }
+        ureq::Error::Transport(transport) => {
+            ApiError::new(format!("连接 Jenkins 失败：{transport}"))
+        }
+    }
+}
+
+fn response_snippet(response: ureq::Response) -> String {
+    let body = response.into_string().unwrap_or_default();
+    let text = strip_html(&body);
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let snippet: String = collapsed.chars().take(220).collect();
+    if snippet.is_empty() {
+        String::new()
+    } else {
+        format!("详情：{snippet}")
+    }
+}
+
+fn strip_html(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut inside_tag = false;
+    for character in input.chars() {
+        match character {
+            '<' => {
+                inside_tag = true;
+                output.push(' ');
+            }
+            '>' => {
+                inside_tag = false;
+                output.push(' ');
+            }
+            _ if !inside_tag => output.push(character),
+            _ => {}
+        }
+    }
+    output
+}
+
+fn resolve_location(origin: &str, job_url: &str, location: &str) -> String {
+    if location.starts_with("http://") || location.starts_with("https://") {
+        location.to_string()
+    } else if location.starts_with('/') {
+        format!("{}{}", origin.trim_end_matches('/'), location)
+    } else {
+        format!(
+            "{}/{}",
+            job_url.trim_end_matches('/'),
+            location.trim_start_matches('/')
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Mutex};
+    use std::thread::JoinHandle;
+
+    #[test]
+    fn normalizes_view_build_and_bare_urls() {
+        let parsed =
+            parse_job_url("https://jenkins.example.com/view/team%20one/job/my-app/").unwrap();
+        assert_eq!(
+            parsed.url,
+            "https://jenkins.example.com/view/team%20one/job/my-app"
+        );
+        assert_eq!(parsed.name, "my-app");
+        assert_eq!(parsed.path, "/view/team%20one/job/my-app");
+        assert_eq!(parsed.origin, "https://jenkins.example.com");
+
+        let parsed =
+            parse_job_url("https://jenkins.example.com/view/team/job/web/build?delay=0").unwrap();
+        assert_eq!(parsed.url, "https://jenkins.example.com/view/team/job/web");
+
+        let parsed = parse_job_url("jenkins.example.com/job/folder/job/api").unwrap();
+        assert_eq!(parsed.url, "https://jenkins.example.com/job/folder/job/api");
+        assert_eq!(parsed.name, "api");
+
+        let parsed = parse_job_url("http://localhost:8080/job/demo/#/configure").unwrap();
+        assert_eq!(parsed.url, "http://localhost:8080/job/demo");
+    }
+
+    #[test]
+    fn parses_project_jobs_against_a_user_domain() {
+        let domain = "https://jenkins.example.com";
+        let full = parse_project_job(
+            "https://jenkins.example.com/view/team/job/web/build?delay=0",
+            domain,
+        )
+        .unwrap();
+        assert_eq!(full.path, "/view/team/job/web");
+        assert_eq!(full.name, "web");
+
+        let path = parse_project_job("/job/api", domain).unwrap();
+        assert_eq!(path.path, "/job/api");
+        assert_eq!(path.name, "api");
+
+        let bare = parse_project_job("worker", domain).unwrap();
+        assert_eq!(bare.path, "/job/worker");
+
+        assert!(parse_project_job("https://other.example.com/job/web", domain).is_err());
+        assert!(parse_project_job("/job/web", "").is_err());
+    }
+
+    #[test]
+    fn normalizes_jenkins_domains() {
+        assert_eq!(
+            normalize_domain("jenkins.example.com").unwrap(),
+            "https://jenkins.example.com"
+        );
+        assert_eq!(
+            normalize_domain("http://localhost:8080/").unwrap(),
+            "http://localhost:8080"
+        );
+        assert!(normalize_domain("https://jenkins.example.com/jenkins").is_err());
+        assert!(normalize_domain("").is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_urls() {
+        assert!(parse_job_url("").is_err());
+        assert!(parse_job_url("https://jenkins.example.com/view/team").is_err());
+        assert!(parse_job_url("https://jenkins.example.com/job").is_err());
+        assert!(parse_job_url("ftp://jenkins.example.com/job/demo").is_err());
+    }
+
+    #[test]
+    fn fetches_git_branch_and_choice_parameters() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let job_url = format!("{base}/view/team/job/demo");
+        let body = r#"{
+            "property": [
+                {"_class": "jenkins.model.BuildDiscarderProperty"},
+                {
+                    "_class": "hudson.model.ParametersDefinitionProperty",
+                    "parameterDefinitions": [
+                        {
+                            "_class": "net.uaznia.lukanus.hudson.plugins.gitparameter.GitParameterDefinition",
+                            "name": "repo_git_tag",
+                            "type": "GitParameterDefinition",
+                            "defaultParameterValue": {"value": "origin/master"},
+                            "allValueItems": {"values": [
+                                {"name": "origin/master", "value": "origin/master"},
+                                {"name": "origin/dev", "value": "origin/dev"}
+                            ]}
+                        },
+                        {
+                            "_class": "hudson.model.ChoiceParameterDefinition",
+                            "name": "target_env",
+                            "type": "ChoiceParameterDefinition",
+                            "defaultParameterValue": {"value": "dev1"},
+                            "choices": ["dev1", "dev2"]
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        let server = MockServer::spawn(listener, vec![MockResponse::json(200, body)]);
+
+        let parameters = fetch_job_parameters(&job_url, "alice", "token-123").unwrap();
+
+        assert_eq!(parameters.branch_parameter.as_deref(), Some("repo_git_tag"));
+        assert_eq!(parameters.parameters.len(), 2);
+        assert!(parameters.parameters[0].is_git);
+        assert_eq!(
+            parameters.parameters[0].choices,
+            vec!["origin/master", "origin/dev"]
+        );
+        assert_eq!(parameters.parameters[0].default_value, "origin/master");
+        assert_eq!(parameters.parameters[1].choices, vec!["dev1", "dev2"]);
+        assert_eq!(parameters.parameters[1].default_value, "dev1");
+
+        let requests = server.finish();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].path.starts_with("/view/team/job/demo/api/json"));
+    }
+
+    #[test]
+    fn triggers_queues_and_finishes_against_mock_jenkins() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let job_url = format!("{base}/view/team/job/demo");
+        let build_url = format!("{base}/view/team/job/demo/7/");
+
+        let crumb_body = r#"{"crumbRequestField":"Jenkins-Crumb","crumb":"abc123"}"#;
+        let queue_body = format!(
+            r#"{{"executable":{{"number":7,"url":"{build_url}"}},"why":null,"cancelled":false}}"#
+        );
+        let build_body = format!(
+            r#"{{"number":7,"building":false,"result":"SUCCESS","url":"{build_url}","timestamp":1700000000000,"duration":45000}}"#
+        );
+
+        let server = MockServer::spawn(
+            listener,
+            vec![
+                MockResponse::json(200, crumb_body),
+                MockResponse::empty(201).header("Location", format!("{base}/queue/item/42/")),
+                MockResponse::json(200, queue_body),
+                MockResponse::json(200, build_body),
+            ],
+        );
+
+        let queue_url = trigger(
+            &job_url,
+            &[("RELEASE_ENV", "sandbox")],
+            "alice",
+            "token-123",
+        )
+        .unwrap();
+        assert_eq!(queue_url, format!("{base}/queue/item/42/"));
+
+        let mut state = PollState::new(queue_url);
+        let first = poll_once(&mut state, "alice", "token-123").unwrap();
+        assert_eq!(
+            first,
+            PollUpdate::Building {
+                number: 7,
+                url: build_url.clone()
+            }
+        );
+
+        let finished = poll_once(&mut state, "alice", "token-123").unwrap();
+        match finished {
+            PollUpdate::Finished {
+                number,
+                result,
+                url,
+                timestamp_ms,
+                duration_ms,
+            } => {
+                assert_eq!(number, 7);
+                assert_eq!(result, "SUCCESS");
+                assert_eq!(url, build_url);
+                assert_eq!(timestamp_ms, 1_700_000_000_000);
+                assert_eq!(duration_ms, Some(45_000));
+            }
+            other => panic!("expected finished, got {other:?}"),
+        }
+
+        let requests = server.finish();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].path, "/crumbIssuer/api/json");
+
+        assert_eq!(requests[1].method, "POST");
+        assert_eq!(requests[1].path, "/view/team/job/demo/buildWithParameters");
+        let expected_auth = format!("Basic {}", BASE64.encode("alice:token-123"));
+        assert_eq!(
+            requests[1].headers.get("authorization"),
+            Some(&expected_auth)
+        );
+        assert_eq!(
+            requests[1].headers.get("jenkins-crumb").map(String::as_str),
+            Some("abc123")
+        );
+        assert_eq!(requests[1].body, "RELEASE_ENV=sandbox");
+
+        assert_eq!(
+            requests[2].path,
+            "/queue/item/42/api/json?tree=executable%5Bnumber,url%5D,why,cancelled,blocked,stuck"
+        );
+        assert_eq!(
+            requests[3].path,
+            "/view/team/job/demo/7/api/json?tree=number,building,result,url,timestamp,duration"
+        );
+    }
+
+    struct MockServer {
+        requests: Arc<Mutex<Vec<MockRequest>>>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl MockServer {
+        fn spawn(listener: TcpListener, responses: Vec<MockResponse>) -> Self {
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let recorded = requests.clone();
+            let handle = std::thread::spawn(move || {
+                for response in responses {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        return;
+                    };
+                    let request = read_request(&mut stream);
+                    recorded.lock().unwrap().push(request);
+                    let _ = write_response(&mut stream, response);
+                }
+            });
+            Self {
+                requests,
+                handle: Some(handle),
+            }
+        }
+
+        fn finish(mut self) -> Vec<MockRequest> {
+            if let Some(handle) = self.handle.take() {
+                handle.join().unwrap();
+            }
+            Arc::try_unwrap(self.requests)
+                .expect("server thread released requests")
+                .into_inner()
+                .unwrap()
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct MockRequest {
+        method: String,
+        path: String,
+        headers: HashMap<String, String>,
+        body: String,
+    }
+
+    struct MockResponse {
+        status: u16,
+        reason: &'static str,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    impl MockResponse {
+        fn empty(status: u16) -> Self {
+            Self {
+                status,
+                reason: "Created",
+                headers: Vec::new(),
+                body: Vec::new(),
+            }
+        }
+
+        fn json(status: u16, body: impl Into<String>) -> Self {
+            Self {
+                status,
+                reason: "OK",
+                headers: vec![("Content-Type".into(), "application/json".into())],
+                body: body.into().into_bytes(),
+            }
+        }
+
+        fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+            self.headers.push((name.into(), value.into()));
+            self
+        }
+    }
+
+    fn read_request(stream: &mut TcpStream) -> MockRequest {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut request_line = String::new();
+        reader.read_line(&mut request_line).unwrap();
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or_default().to_string();
+        let path = parts.next().unwrap_or_default().to_string();
+
+        let mut headers = HashMap::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let line = line.trim_end_matches(['\r', '\n']);
+            if line.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+            }
+        }
+
+        let content_length = headers
+            .get("content-length")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut body = vec![0; content_length];
+        reader.read_exact(&mut body).unwrap();
+
+        MockRequest {
+            method,
+            path,
+            headers,
+            body: String::from_utf8_lossy(&body).to_string(),
+        }
+    }
+
+    fn write_response(stream: &mut TcpStream, response: MockResponse) -> std::io::Result<()> {
+        let mut head = format!(
+            "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            response.status,
+            response.reason,
+            response.body.len()
+        );
+        for (name, value) in response.headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str("\r\n");
+        stream.write_all(head.as_bytes())?;
+        stream.write_all(&response.body)?;
+        stream.flush()
+    }
+}
