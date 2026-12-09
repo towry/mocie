@@ -58,6 +58,10 @@ pub struct Project {
     /// 0 in configs written before this was recorded.
     #[serde(default)]
     pub last_used_at_ms: i64,
+    /// Publish without submitting any parameters; Jenkins applies the
+    /// defaults of whatever parameters the job defines.
+    #[serde(default)]
+    pub no_parameters: bool,
     pub last_build: Option<LastBuild>,
     /// Legacy full URL from schema version 1.
     #[serde(rename = "job_url", default, skip_serializing_if = "Option::is_none")]
@@ -108,6 +112,7 @@ impl Default for Project {
             parameters: Vec::new(),
             created_at_ms: 0,
             last_used_at_ms: 0,
+            no_parameters: false,
             last_build: None,
             legacy_job_url: None,
         }

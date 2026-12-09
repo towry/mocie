@@ -7,6 +7,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, Theme,
     TitleBar, WindowExt as _,
     button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
     form::{Field, Form},
     h_flex,
     input::{Input, InputContentType, InputEvent, InputState, Textarea, TextareaState},
@@ -207,6 +208,7 @@ pub struct MocieApp {
     user_color: String,
 
     auto_project_name: bool,
+    no_parameters: bool,
     draft_parameters: Vec<DraftParameter>,
     draft_branch_parameter: Option<String>,
     parameter_state: ParameterState,
@@ -349,6 +351,7 @@ impl MocieApp {
             param_edit_input,
             user_color,
             auto_project_name: true,
+            no_parameters: false,
             draft_parameters: Vec::new(),
             draft_branch_parameter: None,
             parameter_state: ParameterState::Idle,
@@ -367,6 +370,7 @@ impl MocieApp {
             .clone()
             .or_else(|| self.config.users.first().map(|user| user.id.clone()));
         self.auto_project_name = true;
+        self.no_parameters = false;
         self.form_error = None;
         self.draft_parameters.clear();
         self.draft_branch_parameter = None;
@@ -386,6 +390,7 @@ impl MocieApp {
         };
         self.editing_project = Some(id);
         self.selected_user_id = Some(project.user_id);
+        self.no_parameters = project.no_parameters;
         self.auto_project_name = false;
         self.form_error = None;
         self.draft_parameters.clear();
@@ -680,7 +685,9 @@ impl MocieApp {
             raw_name
         };
 
-        let (branch, parameters, branch_parameter) = if self.draft_parameters.is_empty() {
+        let (branch, parameters, branch_parameter) = if self.no_parameters {
+            (String::new(), Vec::new(), "RELEASE_ENV".to_string())
+        } else if self.draft_parameters.is_empty() {
             let branch = self.branch_input.read(cx).value().trim().to_string();
             if branch.is_empty() {
                 self.form_error = Some("默认发布分支不能为空".into());
@@ -744,6 +751,7 @@ impl MocieApp {
                 project.branch = branch;
                 project.branch_parameter = branch_parameter;
                 project.parameters = parameters;
+                project.no_parameters = self.no_parameters;
                 project.last_used_at_ms = now_ms();
                 saved_label = format!("已更新项目「{name}」");
                 self.selected_project_id = Some(id.clone());
@@ -764,6 +772,7 @@ impl MocieApp {
                 parameters,
                 created_at_ms: now_ms(),
                 last_used_at_ms: now_ms(),
+                no_parameters: self.no_parameters,
                 last_build: None,
                 legacy_job_url: None,
             });
@@ -1065,25 +1074,31 @@ impl MocieApp {
         let username = user.username.clone();
         let token = user.token.clone();
         let task_id = id.clone();
-        let mut run_parameters = project
-            .parameters
-            .iter()
-            .map(|parameter| (parameter.name.clone(), parameter.value.clone()))
-            .collect::<Vec<_>>();
-        if run_parameters.is_empty() {
-            run_parameters.push(("RELEASE_ENV".to_string(), project.branch.clone()));
-        } else if !project.branch_parameter.is_empty() {
-            if let Some(parameter) = run_parameters
-                .iter_mut()
-                .find(|(name, _)| name == &project.branch_parameter)
-            {
-                parameter.1 = project.branch.clone();
-            } else {
-                run_parameters.push((project.branch_parameter.clone(), project.branch.clone()));
+        let mut run_parameters = if project.no_parameters {
+            Vec::new()
+        } else {
+            let mut run_parameters = project
+                .parameters
+                .iter()
+                .map(|parameter| (parameter.name.clone(), parameter.value.clone()))
+                .collect::<Vec<_>>();
+            if run_parameters.is_empty() {
+                run_parameters.push(("RELEASE_ENV".to_string(), project.branch.clone()));
+            } else if !project.branch_parameter.is_empty() {
+                if let Some(parameter) = run_parameters
+                    .iter_mut()
+                    .find(|(name, _)| name == &project.branch_parameter)
+                {
+                    parameter.1 = project.branch.clone();
+                } else {
+                    run_parameters.push((project.branch_parameter.clone(), project.branch.clone()));
+                }
             }
-        }
+            run_parameters
+        };
         let saved_branch_parameter = project.branch_parameter.clone();
         let saved_branch = project.branch.clone();
+        let no_parameters = project.no_parameters;
         self.publish_states.insert(
             id.clone(),
             PublishState {
@@ -1107,35 +1122,43 @@ impl MocieApp {
             // value Jenkins no longer offers aborts here with a clear
             // message instead of failing the trigger with an opaque
             // server 500; a failed refresh falls back to saved values.
-            let _ = this.update(cx, |this, cx| {
-                this.set_publish_message(&task_id, "正在读取 Jenkins 参数…".to_string(), cx);
-            });
-            let fetch_job_url = job_url.clone();
-            let fetch_user = username.clone();
-            let fetch_token = token.clone();
-            let fetched = cx
-                .background_spawn(async move {
-                    jenkins::fetch_job_parameters(&fetch_job_url, &fetch_user, &fetch_token)
-                })
-                .await;
-            if let Ok(fetched) = fetched {
-                match jenkins::resolve_publish_parameters(
-                    &run_parameters,
-                    &saved_branch_parameter,
-                    &saved_branch,
-                    &fetched,
-                ) {
-                    Ok(resolved) => {
-                        run_parameters = resolved;
-                        let _ = this.update(cx, |this, cx| {
-                            this.apply_refreshed_parameters(&task_id, fetched, cx);
-                        });
-                    }
-                    Err(problem) => {
-                        let _ = this.update(cx, |this, cx| {
-                            this.finish_publish(&task_id, PublishPhase::Failure, problem, None, cx);
-                        });
-                        return;
+            if !no_parameters {
+                let _ = this.update(cx, |this, cx| {
+                    this.set_publish_message(&task_id, "正在读取 Jenkins 参数…".to_string(), cx);
+                });
+                let fetch_job_url = job_url.clone();
+                let fetch_user = username.clone();
+                let fetch_token = token.clone();
+                let fetched = cx
+                    .background_spawn(async move {
+                        jenkins::fetch_job_parameters(&fetch_job_url, &fetch_user, &fetch_token)
+                    })
+                    .await;
+                if let Ok(fetched) = fetched {
+                    match jenkins::resolve_publish_parameters(
+                        &run_parameters,
+                        &saved_branch_parameter,
+                        &saved_branch,
+                        &fetched,
+                    ) {
+                        Ok(resolved) => {
+                            run_parameters = resolved;
+                            let _ = this.update(cx, |this, cx| {
+                                this.apply_refreshed_parameters(&task_id, fetched, cx);
+                            });
+                        }
+                        Err(problem) => {
+                            let _ = this.update(cx, |this, cx| {
+                                this.finish_publish(
+                                    &task_id,
+                                    PublishPhase::Failure,
+                                    problem,
+                                    None,
+                                    cx,
+                                );
+                            });
+                            return;
+                        }
                     }
                 }
             }
@@ -2941,7 +2964,38 @@ impl MocieApp {
             );
         }
 
-        if !project.parameters.is_empty() {
+        if project.no_parameters {
+            root = root.child(
+                card(&theme)
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(theme.muted_foreground)
+                            .child("发布参数"),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child("无参数发布：点击发布后不带任何参数，由 Jenkins 使用默认值。"),
+                    )
+                    .child(
+                        button("setup-parameters")
+                            .outline()
+                            .small()
+                            .icon(IconName::RefreshCw)
+                            .label("修改发布方式")
+                            .on_click(cx.listener({
+                                let id = id.clone();
+                                move |this, _, window, cx| {
+                                    this.start_edit_project(id.clone(), window, cx);
+                                }
+                            })),
+                    ),
+            );
+        } else if !project.parameters.is_empty() {
             let mut parameter_card = card(&theme).gap_3().child(
                 h_flex()
                     .items_center()
@@ -3102,12 +3156,16 @@ impl MocieApp {
         }
 
         let parameter_count = project.parameters.len();
-        let parameter_tag = if parameter_count > 0 {
+        let parameter_tag = if project.no_parameters {
+            "无参数".to_string()
+        } else if parameter_count > 0 {
             format!("{parameter_count} 个参数")
         } else {
             branch.clone()
         };
-        let publish_hint = if parameter_count > 0 {
+        let publish_hint = if project.no_parameters {
+            "点击发布后不带任何参数请求 Jenkins 构建，全部参数使用 Jenkins 默认值。".to_string()
+        } else if parameter_count > 0 {
             format!(
                 "点击发布后，Mocie 会请求 Jenkins 的 buildWithParameters，并提交这个项目保存的 {parameter_count} 个参数；当前分支 {branch}。"
             )
@@ -3622,24 +3680,31 @@ impl MocieApp {
             }
         }
 
-        let parameter_state = match &self.parameter_state {
-            ParameterState::Idle => (
-                "还没有读取 Jenkins 参数".to_string(),
-                theme.muted_foreground,
-            ),
-            ParameterState::Loading => ("正在从 Jenkins 读取参数…".to_string(), theme.info),
-            ParameterState::Ready if self.draft_parameters.is_empty() => (
-                "这个 Job 没有参数，发布时会使用下面填写的默认分支".to_string(),
-                theme.muted_foreground,
-            ),
-            ParameterState::Ready => (
-                format!(
-                    "已读取 {} 个参数，发布时会一起提交",
-                    self.draft_parameters.len()
+        let parameter_state = if self.no_parameters {
+            (
+                "无参数发布已开启：保存后直接按 Jenkins 默认值构建".to_string(),
+                theme.info,
+            )
+        } else {
+            match &self.parameter_state {
+                ParameterState::Idle => (
+                    "还没有读取 Jenkins 参数".to_string(),
+                    theme.muted_foreground,
                 ),
-                theme.success,
-            ),
-            ParameterState::Error(error) => (error.to_string(), theme.danger),
+                ParameterState::Loading => ("正在从 Jenkins 读取参数…".to_string(), theme.info),
+                ParameterState::Ready if self.draft_parameters.is_empty() => (
+                    "这个 Job 没有参数，发布时会使用下面填写的默认分支".to_string(),
+                    theme.muted_foreground,
+                ),
+                ParameterState::Ready => (
+                    format!(
+                        "已读取 {} 个参数，发布时会一起提交",
+                        self.draft_parameters.len()
+                    ),
+                    theme.success,
+                ),
+                ParameterState::Error(error) => (error.to_string(), theme.danger),
+            }
         };
         let mut fetch_button = button("fetch-parameters")
             .outline()
@@ -3649,9 +3714,9 @@ impl MocieApp {
             } else {
                 "读取 Jenkins 参数"
             })
-            .disabled(matches!(self.parameter_state, ParameterState::Loading))
+            .disabled(self.no_parameters || matches!(self.parameter_state, ParameterState::Loading))
             .when(
-                matches!(self.parameter_state, ParameterState::Loading),
+                self.no_parameters || matches!(self.parameter_state, ParameterState::Loading),
                 |this| this.cursor_default(),
             )
             .on_click(cx.listener(|this, _, window, cx| {
@@ -3663,6 +3728,18 @@ impl MocieApp {
 
         let parameter_block = v_flex()
             .gap_2()
+            .child(
+                Checkbox::new("no-parameters-toggle")
+                    .label("无参数发布（不带任何参数，使用 Jenkins 默认值）")
+                    .checked(self.no_parameters)
+                    .on_click(cx.listener(|this, checked, _, cx| {
+                        this.no_parameters = *checked;
+                        if this.no_parameters {
+                            this.form_error = None;
+                        }
+                        cx.notify();
+                    })),
+            )
             .child(
                 h_flex()
                     .flex_wrap()
@@ -3713,7 +3790,9 @@ impl MocieApp {
                     .child(parameter_block),
             );
 
-        if self.draft_parameters.is_empty() {
+        if self.no_parameters {
+            // No branch/parameter fields: Jenkins defaults apply.
+        } else if self.draft_parameters.is_empty() {
             form = form.child(
                 Field::new()
                     .label("默认发布分支")
