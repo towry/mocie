@@ -645,12 +645,15 @@ pub fn fetch_complete_log(build_url: &str, username: &str, token: &str) -> ApiRe
 fn log_error(error: ureq::Error) -> ApiError {
     match error {
         ureq::Error::Status(status, response) => {
-            let snippet = response_snippet(response);
+            let context = error_context(response);
+            let snippet = &context.snippet;
             let message = match status {
                 401 => format!("Jenkins 认证失败（HTTP 401），请检查用户名和 API Token。{snippet}"),
                 403 => status_forbidden(
                     "日志读取",
-                    &snippet,
+                    snippet,
+                    context.authenticated_as.as_deref(),
+                    context.required_permission.as_deref(),
                     "请检查用户名、API Token 和该用户的读取权限",
                 ),
                 404 => "Jenkins 找不到这次构建的日志，可能已被清理或构建地址不对。".to_string(),
@@ -713,12 +716,15 @@ fn get_json(agent: &ureq::Agent, endpoint: &str, auth: &str) -> ApiResult<Value>
 fn trigger_error(error: ureq::Error) -> ApiError {
     match error {
         ureq::Error::Status(status, response) => {
-            let snippet = response_snippet(response);
+            let context = error_context(response);
+            let snippet = &context.snippet;
             let message = match status {
                 401 => "Jenkins 认证失败（HTTP 401），请检查用户名和 API Token。".to_string(),
                 403 => status_forbidden(
                     "构建请求",
-                    &snippet,
+                    snippet,
+                    context.authenticated_as.as_deref(),
+                    context.required_permission.as_deref(),
                     "请确认该用户有构建权限、Token 有效且 CSRF 配置允许 API 调用",
                 ),
                 404 => "找不到这个 Jenkins Job（HTTP 404），请检查 Job 连接。".to_string(),
@@ -735,12 +741,15 @@ fn trigger_error(error: ureq::Error) -> ApiError {
 fn request_error(error: ureq::Error) -> ApiError {
     match error {
         ureq::Error::Status(status, response) => {
-            let snippet = response_snippet(response);
+            let context = error_context(response);
+            let snippet = &context.snippet;
             let message = match status {
                 401 => format!("Jenkins 认证失败（HTTP 401），请检查用户名和 API Token。{snippet}"),
                 403 => status_forbidden(
                     "状态查询",
-                    &snippet,
+                    snippet,
+                    context.authenticated_as.as_deref(),
+                    context.required_permission.as_deref(),
                     "请检查用户名、API Token 和该用户的读取权限",
                 ),
                 404 => "Jenkins 找不到队列或构建信息，可能已被清理；请到 Jenkins 查看结果。"
@@ -758,30 +767,105 @@ fn request_error(error: ureq::Error) -> ApiError {
 /// Actionable guidance for the two 403 bodies Jenkins commonly returns to
 /// API clients, recognized from the (already length-capped) response
 /// snippet. Returns None for any other forbidden reason.
-fn forbidden_hint(snippet: &str) -> Option<&'static str> {
-    if snippet.contains("Overall/Read") {
-        Some(
-            "当前 Token 用户缺少 Overall/Read 权限。请管理员直接给该用户授予 Overall/Read（只授予「Authenticated Users」组时，API Token 调用可能拿不到该组权限），并确认它对这个 Job 有读取权限",
-        )
-    } else if snippet.contains("No valid crumb") {
-        Some(
-            "Jenkins 要求请求携带有效的 CSRF crumb。请确认配置里填的是 API Token 而不是登录密码（API Token 调用在现代 Jenkins 上免 crumb）",
-        )
-    } else {
-        None
+fn forbidden_hint(
+    snippet: &str,
+    authenticated_as: Option<&str>,
+    required_permission: Option<&str>,
+) -> Option<String> {
+    if authenticated_as == Some("anonymous") {
+        return Some(
+            "Jenkins 认为这个请求没有带有效凭证（以匿名身份到达）。请确认用户名和 API Token 填对了，并检查 Jenkins 地址是否会跳转到别的域名（跳转时 Authorization 头可能被去掉）"
+                .to_string(),
+        );
     }
+    if required_permission == Some("hudson.model.Hudson.Read")
+        || snippet.contains("Overall/Read")
+        || snippet.contains("Hudson.Read")
+    {
+        return Some(
+            "当前 Token 用户缺少 Overall/Read 权限。请管理员直接给该用户授予 Overall/Read（只授予「Authenticated Users」组时，API Token 调用可能拿不到该组权限），并确认它对这个 Job 有读取权限"
+                .to_string(),
+        );
+    }
+    if let Some(required) = required_permission
+        && required.ends_with(".Read")
+    {
+        return Some(format!(
+            "当前 Token 用户缺少 {required} 权限，请管理员给该用户授予这个权限（Overall/Read 不要只授予用户组）"
+        ));
+    }
+    if snippet.contains("No valid crumb") {
+        return Some(
+            "Jenkins 要求请求携带有效的 CSRF crumb。请确认配置里填的是 API Token 而不是登录密码（API Token 调用在现代 Jenkins 上免 crumb）"
+                .to_string(),
+        );
+    }
+    None
 }
 
-fn status_forbidden(action: &str, snippet: &str, fallback: &str) -> String {
-    match forbidden_hint(snippet) {
-        Some(hint) => format!("Jenkins 拒绝了{action}（HTTP 403）：{hint}。{snippet}"),
-        None => format!("Jenkins 拒绝了{action}（HTTP 403），{fallback}。{snippet}"),
+fn status_forbidden(
+    action: &str,
+    snippet: &str,
+    authenticated_as: Option<&str>,
+    required_permission: Option<&str>,
+    fallback: &str,
+) -> String {
+    let mut message = match forbidden_hint(snippet, authenticated_as, required_permission) {
+        Some(hint) => format!("Jenkins 拒绝了{action}（HTTP 403）：{hint}"),
+        None => format!("Jenkins 拒绝了{action}（HTTP 403），{fallback}"),
+    };
+    if let Some(identity) = authenticated_as {
+        message.push_str(&format!("（Jenkins 认出的身份：{identity}）"));
+    }
+    if let Some(required) = required_permission {
+        message.push_str(&format!("（要求的权限：{required}）"));
+    }
+    message.push_str(&format!("。{snippet}"));
+    message
+}
+
+/// Jenkins' 403 pages carry the decisive detail in an HTML comment
+/// (which permission was needed), so comment text is kept alongside the
+/// visible text instead of being stripped with the tags.
+fn html_comments(input: &str) -> String {
+    let mut comments = String::new();
+    let mut rest = input;
+    while let Some(start) = rest.find("<!--") {
+        let after = &rest[start + 4..];
+        let Some(end) = after.find("-->") else {
+            break;
+        };
+        comments.push(' ');
+        comments.push_str(&after[..end]);
+        rest = &after[end + 3..];
+    }
+    comments
+}
+
+/// What Jenkins told us about a failed request: the body snippet plus the
+/// identity/permission headers its error responses carry.
+struct ErrorContext {
+    snippet: String,
+    authenticated_as: Option<String>,
+    required_permission: Option<String>,
+}
+
+fn error_context(response: ureq::Response) -> ErrorContext {
+    let authenticated_as = response
+        .header("X-You-Are-Authenticated-As")
+        .map(str::to_string);
+    let required_permission = response.header("X-Required-Permission").map(str::to_string);
+    let snippet = response_snippet(response);
+    ErrorContext {
+        snippet,
+        authenticated_as,
+        required_permission,
     }
 }
 
 fn response_snippet(response: ureq::Response) -> String {
     let body = response.into_string().unwrap_or_default();
-    let text = strip_html(&body);
+    let text = format!("{} {}", strip_html(&body), html_comments(&body));
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let snippet: String = collapsed.chars().take(400).collect();
     if snippet.is_empty() {
@@ -1132,16 +1216,82 @@ mod tests {
 
     #[test]
     fn forbidden_hint_recognizes_jenkins_error_bodies() {
-        let overall = forbidden_hint("详情：alice is missing the Overall/Read permission")
-            .expect("overall/read hint");
+        let overall = forbidden_hint(
+            "详情：alice is missing the Overall/Read permission",
+            None,
+            None,
+        )
+        .expect("overall/read hint");
         assert!(overall.contains("Overall/Read"));
 
-        let crumb =
-            forbidden_hint("No valid crumb was included in the request").expect("crumb hint");
+        let crumb = forbidden_hint("No valid crumb was included in the request", None, None)
+            .expect("crumb hint");
         assert!(crumb.contains("crumb"));
 
-        assert_eq!(forbidden_hint("some other forbidden page"), None);
-        assert_eq!(forbidden_hint(""), None);
+        assert_eq!(
+            forbidden_hint("some other forbidden page", None, None),
+            None
+        );
+        assert_eq!(forbidden_hint("", None, None), None);
+    }
+
+    #[test]
+    fn forbidden_hint_reads_identity_and_required_permission_headers() {
+        // Authenticated but not authorized: Jenkins names the missing
+        // permission in a header even when the visible body only says
+        // "Authentication required".
+        let overall = forbidden_hint(
+            "详情：Authentication required",
+            Some("alice"),
+            Some("hudson.model.Hudson.Read"),
+        )
+        .expect("header-derived overall/read hint");
+        assert!(overall.contains("Overall/Read"));
+
+        // Credentials never arrived.
+        let anonymous = forbidden_hint(
+            "详情：Authentication required",
+            Some("anonymous"),
+            Some("hudson.model.Hudson.Read"),
+        )
+        .expect("anonymous hint");
+        assert!(anonymous.contains("匿名"));
+
+        let item_read =
+            forbidden_hint("", Some("alice"), Some("hudson.model.Item.Read")).expect("item hint");
+        assert!(item_read.contains("hudson.model.Item.Read"));
+    }
+
+    #[test]
+    fn html_comments_keep_the_permission_jenkins_only_writes_in_a_comment() {
+        let body = "<html><title>Authentication required</title>\
+            <!-- Permission you need to have (but didn't): hudson.model.Hudson.Read --></html>";
+        let comments = html_comments(body);
+        assert!(comments.contains("Hudson.Read"), "{comments}");
+        assert!(forbidden_hint(&comments, None, None).is_some());
+    }
+
+    #[test]
+    fn status_poll_403_names_missing_permission_from_response_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+
+        let server = MockServer::spawn(
+            listener,
+            vec![
+                MockResponse::empty(403)
+                    .header("X-You-Are-Authenticated-As", "alice")
+                    .header("X-Required-Permission", "hudson.model.Hudson.Read"),
+            ],
+        );
+
+        let mut state = PollState::new(format!("{base}/queue/item/1/"));
+        let error = poll_once(&mut state, "alice", "token-123").unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("Overall/Read"), "{message}");
+        assert!(message.contains("alice"), "{message}");
+
+        server.finish();
     }
 
     struct MockServer {
