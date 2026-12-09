@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use gpui_kit::base::SelectableText;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, Theme,
     TitleBar, WindowExt as _,
@@ -3012,22 +3013,51 @@ impl MocieApp {
 
     fn render_build_log(&self, log: &str, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        div()
-            .id("build-log")
-            .track_scroll(&self.log_scroll_handle)
-            .w_full()
-            .max_h(px(340.))
-            .overflow_y_scroll()
-            .rounded_md()
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.muted.opacity(0.4))
-            .p_3()
+        let log_text = log.to_string();
+        v_flex()
+            .gap_2()
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(theme.muted_foreground)
+                            .child("控制台日志"),
+                    )
+                    .child(
+                        button("copy-build-log")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Copy)
+                            .label("复制日志")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(log_text.clone()));
+                                this.notice = Some(Notice::success("日志已复制"));
+                                cx.notify();
+                            })),
+                    ),
+            )
             .child(
                 div()
-                    .font_family(theme.mono_font_family.clone())
-                    .text_xs()
-                    .child(log.to_string()),
+                    .id("build-log")
+                    .track_scroll(&self.log_scroll_handle)
+                    .w_full()
+                    .max_h(px(340.))
+                    .overflow_y_scroll()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.muted.opacity(0.4))
+                    .p_3()
+                    .child(
+                        div()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_xs()
+                            .child(SelectableText::new("build-log-text", log.to_string())),
+                    ),
             )
     }
 
