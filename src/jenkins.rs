@@ -277,7 +277,22 @@ pub fn fetch_job_parameters(
     );
     let agent = build_agent();
     let auth = auth_header(username, token);
-    let value = get_json(&agent, &endpoint, &auth)?;
+    let value = match get_json(&agent, &endpoint, &auth) {
+        Ok(value) => value,
+        Err(_) => {
+            // The full tree asks Jenkins to compute GitParameter value
+            // lists (git ls-remote) inline; where that computation
+            // fails, the whole api/json call can 500 even though the
+            // definitions themselves are fine. Retry with a safe tree
+            // (no allValueItems) and let the fill-endpoint fallback
+            // below source Git choices individually.
+            let endpoint = format!(
+                "{}/api/json?tree=property%5BparameterDefinitions%5Bname,type,defaultParameterValue%5Bvalue%5D,choices%5D%5D",
+                parsed.url.trim_end_matches('/')
+            );
+            get_json(&agent, &endpoint, &auth)?
+        }
+    };
 
     let mut parameters = Vec::new();
     if let Some(definitions) =
@@ -313,10 +328,23 @@ pub fn fetch_job_parameters(
                 .and_then(value_as_string)
                 .unwrap_or_default();
             let mut choices = if is_git {
-                definition
+                let mut choices = definition
                     .get("allValueItems")
                     .map(choice_values_from)
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                // A listing the plugin itself reported as failed only
+                // carries the default value; treat it as no choices so
+                // callers fall back to manual entry instead of trusting
+                // a one-item list.
+                let listing_failed = definition
+                    .get("allValueItems")
+                    .and_then(|items| items.get("errors"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|errors| !errors.is_empty());
+                if listing_failed {
+                    choices.clear();
+                }
+                choices
             } else {
                 definition
                     .get("choices")
@@ -354,6 +382,66 @@ pub fn fetch_job_parameters(
         parameters,
         branch_parameter,
     })
+}
+
+/// Merge saved parameter values over freshly fetched definitions for
+/// one publish, so the submitted set matches what the Jenkins web UI
+/// would send. Saved values win while Jenkins still offers them; a
+/// saved or branch value that is no longer among the choices aborts
+/// with an actionable message instead of letting Jenkins fail the
+/// trigger with an opaque 500. Parameters the job no longer defines
+/// are dropped. Falls back to RELEASE_ENV when the job defines no
+/// parameters at all.
+pub fn resolve_publish_parameters(
+    saved: &[(String, String)],
+    branch_parameter: &str,
+    branch: &str,
+    fetched: &JobParameters,
+) -> Result<Vec<(String, String)>, String> {
+    let mut resolved = Vec::new();
+    for definition in &fetched.parameters {
+        let saved_value = saved
+            .iter()
+            .find(|(name, _)| name == &definition.name)
+            .map(|(_, value)| value.as_str())
+            .filter(|value| !value.is_empty());
+        let is_branch = (!branch_parameter.is_empty() && definition.name == branch_parameter)
+            || fetched.branch_parameter.as_deref() == Some(definition.name.as_str());
+        let branch_value = if is_branch && !branch.is_empty() {
+            Some(branch)
+        } else {
+            None
+        };
+
+        let mut value = branch_value
+            .or(saved_value)
+            .unwrap_or(&definition.default_value)
+            .to_string();
+        let authoritative = branch_value.is_some() || saved_value.is_some();
+        if value.is_empty()
+            && let Some(first) = definition.choices.first()
+        {
+            value = first.clone();
+        }
+        if !definition.choices.is_empty()
+            && !definition.choices.iter().any(|choice| choice == &value)
+        {
+            if authoritative {
+                return Err(format!(
+                    "参数「{}」的值「{value}」不在 Jenkins 当前可选范围内，请在详情页重新选择后再发布",
+                    definition.name
+                ));
+            }
+            value = definition.choices[0].clone();
+        }
+        if !value.is_empty() {
+            resolved.push((definition.name.clone(), value));
+        }
+    }
+    if resolved.is_empty() {
+        resolved.push(("RELEASE_ENV".to_string(), branch.to_string()));
+    }
+    Ok(resolved)
 }
 
 fn detect_branch_parameter(parameters: &[FetchedJobParameter]) -> Option<String> {
@@ -1596,6 +1684,104 @@ mod tests {
         assert!(parameters.parameters[0].choices.is_empty());
 
         server.finish();
+    }
+
+    fn fetched_param(
+        name: &str,
+        default_value: &str,
+        choices: &[&str],
+        is_git: bool,
+    ) -> FetchedJobParameter {
+        FetchedJobParameter {
+            name: name.to_string(),
+            parameter_type: if is_git {
+                "GitParameterDefinition".to_string()
+            } else {
+                "ChoiceParameterDefinition".to_string()
+            },
+            default_value: default_value.to_string(),
+            choices: choices.iter().map(|choice| choice.to_string()).collect(),
+            is_git,
+        }
+    }
+
+    #[test]
+    fn resolve_publish_parameters_merges_saved_over_fresh_definitions() {
+        let fetched = JobParameters {
+            branch_parameter: Some("branch".to_string()),
+            parameters: vec![
+                fetched_param("branch", "origin/dev", &["origin/dev", "origin/main"], true),
+                fetched_param("target_env", "prod", &["prod", "staging"], false),
+                fetched_param("note", "", &[], false),
+            ],
+        };
+        let saved = vec![
+            ("branch".to_string(), "origin/main".to_string()),
+            ("target_env".to_string(), "staging".to_string()),
+            ("removed_param".to_string(), "x".to_string()),
+        ];
+
+        let resolved =
+            resolve_publish_parameters(&saved, "branch", "origin/main", &fetched).unwrap();
+        assert_eq!(
+            resolved,
+            vec![
+                ("branch".to_string(), "origin/main".to_string()),
+                ("target_env".to_string(), "staging".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_publish_parameters_rejects_values_no_longer_offered() {
+        let fetched = JobParameters {
+            branch_parameter: Some("branch".to_string()),
+            parameters: vec![fetched_param(
+                "branch",
+                "origin/dev",
+                &["origin/dev", "origin/main"],
+                true,
+            )],
+        };
+        let saved = vec![("branch".to_string(), "origin/gone".to_string())];
+
+        let error =
+            resolve_publish_parameters(&saved, "branch", "origin/gone", &fetched).unwrap_err();
+        assert!(error.contains("branch"), "{error}");
+        assert!(error.contains("origin/gone"), "{error}");
+    }
+
+    #[test]
+    fn resolve_publish_parameters_defaults_and_release_env_fallback() {
+        let fetched = JobParameters {
+            branch_parameter: Some("branch".to_string()),
+            parameters: vec![
+                fetched_param("branch", "", &["origin/dev", "origin/main"], true),
+                fetched_param("target_env", "prod", &["prod", "staging"], false),
+            ],
+        };
+
+        // Nothing saved: branch falls back to first choice, default applies.
+        let resolved = resolve_publish_parameters(&[], "branch", "", &fetched).unwrap();
+        assert_eq!(
+            resolved,
+            vec![
+                ("branch".to_string(), "origin/dev".to_string()),
+                ("target_env".to_string(), "prod".to_string()),
+            ]
+        );
+
+        // Job without any parameters at all: RELEASE_ENV fallback.
+        let fetched = JobParameters {
+            branch_parameter: None,
+            parameters: Vec::new(),
+        };
+        let resolved =
+            resolve_publish_parameters(&[], "RELEASE_ENV", "origin/main", &fetched).unwrap();
+        assert_eq!(
+            resolved,
+            vec![("RELEASE_ENV".to_string(), "origin/main".to_string())]
+        );
     }
 
     struct MockServer {
