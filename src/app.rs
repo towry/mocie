@@ -20,7 +20,8 @@ use gpui_kit::{
     Action, Anchor, Animation, AnimationElement, AnimationExt as _, AppContext as _, Background,
     ClipboardItem, Context, Div, ElementId, Entity, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, Rems, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled, Subscription, Task, Window, div, linear_color_stop, linear_gradient, px, rgb, white,
+    Styled, Subscription, SystemNotification, Task, Window, div, linear_color_stop,
+    linear_gradient, pulsating_between, px, rgb, white,
 };
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
@@ -1441,6 +1442,28 @@ impl MocieApp {
             )));
         }
 
+        // Also post to the OS notification center: builds finish while
+        // the user is typically in another app, where the in-app notice
+        // above is not visible. Platforms without delivery (or denied
+        // authorization) silently no-op inside GPUI.
+        let (notification_title, notification_body) = if phase == PublishPhase::Success {
+            (
+                "构建成功",
+                format!(
+                    "「{project_name}」构建 #{} 成功",
+                    build_number.unwrap_or_default()
+                ),
+            )
+        } else {
+            ("构建失败", format!("「{project_name}」发布失败：{message}"))
+        };
+        cx.show_system_notification(SystemNotification {
+            tag: SharedString::from(format!("mocie-build-{id}")),
+            title: notification_title.into(),
+            body: notification_body.into(),
+            actions: Vec::new(),
+        });
+
         if let Err(error) = store::save(&self.config_path, &self.config) {
             self.notice = Some(Notice::error(format!(
                 "构建状态已更新，但写入本地配置失败：{error}"
@@ -1877,6 +1900,59 @@ impl MocieApp {
                 } else {
                     theme.muted_foreground.opacity(0.5)
                 };
+                let status_icon = match state {
+                    Some(state) => match state.phase {
+                        PublishPhase::Success => Some(IconName::CircleCheck),
+                        PublishPhase::Failure => Some(IconName::CircleX),
+                        _ => None,
+                    },
+                    None => project
+                        .last_build
+                        .as_ref()
+                        .map(|build| match build.result.as_str() {
+                            "SUCCESS" => IconName::CircleCheck,
+                            "UNSTABLE" => IconName::TriangleAlert,
+                            _ => IconName::CircleX,
+                        }),
+                };
+                let indicator = div()
+                    .size_5()
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(status_color.opacity(0.18))
+                    .text_color(status_color)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(if running {
+                        Spinner::new()
+                            .small()
+                            .color(status_color)
+                            .into_any_element()
+                    } else if let Some(icon) = status_icon {
+                        Icon::new(icon).small().into_any_element()
+                    } else {
+                        div()
+                            .size_1()
+                            .rounded_full()
+                            .bg(status_color)
+                            .into_any_element()
+                    });
+                // A running build pulses its badge so it reads at a
+                // glance in the sidebar, unlike a bare small spinner.
+                let indicator = if running {
+                    indicator
+                        .with_animation(
+                            SharedString::from(format!("mailbox-status-pulse-{}", project.id)),
+                            Animation::new(Duration::from_millis(1400))
+                                .repeat()
+                                .with_easing(pulsating_between(0.45, 1.0)),
+                            |element, delta| element.opacity(delta),
+                        )
+                        .into_any_element()
+                } else {
+                    indicator.into_any_element()
+                };
                 let row_background: Background = if selected {
                     linear_gradient(
                         135.,
@@ -1913,41 +1989,26 @@ impl MocieApp {
                             cx.notify();
                         }))
                         .child(
-                            h_flex()
-                                .items_center()
-                                .gap_2()
-                                .child(if running {
-                                    Spinner::new()
-                                        .small()
-                                        .color(theme.warning)
-                                        .into_any_element()
-                                } else {
-                                    div()
-                                        .size_2()
-                                        .rounded_full()
-                                        .bg(status_color)
-                                        .into_any_element()
-                                })
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap_0p5()
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_medium()
-                                                .text_ellipsis()
-                                                .child(project.name.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .text_ellipsis()
-                                                .child(project.branch.clone()),
-                                        ),
-                                ),
+                            h_flex().items_center().gap_2().child(indicator).child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_medium()
+                                            .text_ellipsis()
+                                            .child(project.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .text_ellipsis()
+                                            .child(project.branch.clone()),
+                                    ),
+                            ),
                         ),
                     SharedString::from(format!("mailbox-project-enter-{}", project.id)),
                     &theme,
