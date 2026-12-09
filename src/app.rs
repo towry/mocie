@@ -16,10 +16,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Action, Anchor, AppContext as _, Background, ClipboardItem, Context, Div, Entity, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
-    linear_color_stop, linear_gradient, px, rgb, white,
+    Action, Anchor, Animation, AnimationElement, AnimationExt as _, AppContext as _, Background,
+    ClipboardItem, Context, Div, ElementId, Entity, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, Rems, Render, SharedString, StatefulInteractiveElement as _, Styled,
+    Subscription, Task, Window, div, linear_color_stop, linear_gradient, px, rgb, white,
 };
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
@@ -881,12 +881,12 @@ impl MocieApp {
                         .justify_end()
                         .gap_2()
                         .child(
-                            Button::new("cancel-delete-user")
+                            button("cancel-delete-user")
                                 .label("取消")
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         )
                         .child(
-                            Button::new("confirm-delete-user")
+                            button("confirm-delete-user")
                                 .danger()
                                 .label("删除")
                                 .on_click(move |_, window, cx| {
@@ -953,12 +953,12 @@ impl MocieApp {
                         .justify_end()
                         .gap_2()
                         .child(
-                            Button::new("cancel-delete-project")
+                            button("cancel-delete-project")
                                 .label("取消")
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         )
                         .child(
-                            Button::new("confirm-delete-project")
+                            button("confirm-delete-project")
                                 .danger()
                                 .label("删除")
                                 .on_click(move |_, window, cx| {
@@ -1336,7 +1336,12 @@ impl MocieApp {
         )
     }
 
-    fn render_notice(&self, notice: &Notice, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_notice(
+        &self,
+        notice: &Notice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme().clone();
         let (background, foreground, icon) = match notice.kind {
             NoticeKind::Info => (theme.info.opacity(0.12), theme.info, IconName::Info),
@@ -1348,32 +1353,39 @@ impl MocieApp {
             NoticeKind::Error => (theme.danger.opacity(0.12), theme.danger, IconName::CircleX),
         };
 
-        h_flex()
-            .w_full()
-            .items_start()
-            .gap_2()
-            .px_5()
-            .py_3()
-            .bg(linear_gradient(
-                90.,
-                linear_color_stop(background, 0.),
-                linear_color_stop(background.opacity(0.35), 1.),
-            ))
-            .text_color(foreground)
-            .border_b_1()
-            .border_color(foreground.opacity(0.25))
-            .child(Icon::new(icon).small().mt_0p5())
-            .child(div().flex_1().text_sm().child(notice.text.clone()))
-            .child(
-                Button::new("dismiss-notice")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Close)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.notice = None;
-                        cx.notify();
-                    })),
-            )
+        fade_rise_in(
+            h_flex()
+                .w_full()
+                .items_start()
+                .gap_2()
+                .px_5()
+                .py_3()
+                .bg(linear_gradient(
+                    90.,
+                    linear_color_stop(background, 0.),
+                    linear_color_stop(background.opacity(0.35), 1.),
+                ))
+                .text_color(foreground)
+                .border_b_1()
+                .border_color(foreground.opacity(0.25))
+                .child(Icon::new(icon).small().mt_0p5())
+                .child(div().flex_1().text_sm().child(notice.text.clone()))
+                .child(
+                    button("dismiss-notice")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Close)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.notice = None;
+                            cx.notify();
+                        })),
+                ),
+            SharedString::from(format!("notice-enter-{:?}-{}", notice.kind, notice.text)),
+            &theme,
+            window,
+            theme.motion_tokens().duration_fast,
+            theme.motion_tokens().distance_short,
+        )
     }
 
     fn selected_project(&self) -> Option<&ProjectModel> {
@@ -1426,7 +1438,7 @@ impl MocieApp {
                     h_flex()
                         .gap_1()
                         .child(
-                            Button::new("mailbox-settings")
+                            button("mailbox-settings")
                                 .ghost()
                                 .small()
                                 .icon(IconName::Settings)
@@ -1436,7 +1448,7 @@ impl MocieApp {
                                 })),
                         )
                         .child(
-                            Button::new("mailbox-add-project")
+                            button("mailbox-add-project")
                                 .primary()
                                 .small()
                                 .icon(IconName::Plus)
@@ -1457,7 +1469,7 @@ impl MocieApp {
                         .child("还没有 Jenkins 用户，先添加用户才能创建项目。"),
                 )
                 .child(
-                    Button::new("mailbox-add-first-user")
+                    button("mailbox-add-first-user")
                         .primary()
                         .w_full()
                         .icon(IconName::Plus)
@@ -1483,7 +1495,7 @@ impl MocieApp {
             } else {
                 theme.sidebar.into()
             };
-            filters = filters.child(
+            filters = filters.child(fade_rise_in(
                 div()
                     .id(SharedString::from(format!("mailbox-user-{}", user.id)))
                     .rounded_full()
@@ -1497,6 +1509,10 @@ impl MocieApp {
                     .px_2()
                     .py_1()
                     .cursor_pointer()
+                    .hover(|this| {
+                        this.border_color(if selected { color } else { color.opacity(0.55) })
+                    })
+                    .active(|this| this.opacity(0.85))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.active_user_id = Some(user_id.clone());
                         this.selected_project_id = this
@@ -1515,7 +1531,12 @@ impl MocieApp {
                             .child(div().size_2().rounded_full().bg(color))
                             .child(div().text_xs().font_medium().child(user.display_name())),
                     ),
-            );
+                SharedString::from(format!("mailbox-user-enter-{}", user.id)),
+                &theme,
+                window,
+                theme.motion_tokens().duration_fast,
+                theme.motion_tokens().distance_short,
+            ));
         }
         root = root.child(filters);
 
@@ -1551,7 +1572,7 @@ impl MocieApp {
                             .child("这个用户下还没有项目。"),
                     )
                     .child(
-                        Button::new("mailbox-empty-add-project")
+                        button("mailbox-empty-add-project")
                             .small()
                             .icon(IconName::Plus)
                             .label("添加项目")
@@ -1598,7 +1619,7 @@ impl MocieApp {
                     theme.sidebar.into()
                 };
 
-                list = list.child(
+                list = list.child(fade_rise_in(
                     div()
                         .id(SharedString::from(format!(
                             "mailbox-project-{}",
@@ -1617,6 +1638,7 @@ impl MocieApp {
                         .py_2()
                         .cursor_pointer()
                         .hover(|this| this.bg(theme.sidebar_accent.opacity(0.5)))
+                        .active(|this| this.opacity(0.85))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.selected_project_id = Some(id.clone());
                             this.screen = Screen::Projects;
@@ -1659,7 +1681,12 @@ impl MocieApp {
                                         ),
                                 ),
                         ),
-                );
+                    SharedString::from(format!("mailbox-project-enter-{}", project.id)),
+                    &theme,
+                    window,
+                    theme.motion_tokens().duration_fast,
+                    theme.motion_tokens().distance_short,
+                ));
             }
         }
 
@@ -1686,7 +1713,7 @@ impl MocieApp {
                     .child("从左侧选择一个项目，或添加新项目。"),
             )
             .child(
-                Button::new("no-selection-add")
+                button("no-selection-add")
                     .primary()
                     .small()
                     .icon(IconName::Plus)
@@ -1698,10 +1725,11 @@ impl MocieApp {
     }
 
     fn render_content(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme().clone();
         let mut outer = v_flex().flex_1().h_full().min_w_0().min_h_0();
 
         if let Some(notice) = &self.notice {
-            outer = outer.child(self.render_notice(notice, cx));
+            outer = outer.child(self.render_notice(notice, window, cx));
         }
 
         let inner = match self.screen {
@@ -1730,7 +1758,8 @@ impl MocieApp {
             self.selected_project_id.as_deref().unwrap_or("none")
         );
 
-        outer.child(
+        let enter_id = SharedString::from(format!("enter-{scroll_id}"));
+        outer.child(fade_rise_in(
             div()
                 .id(SharedString::from(scroll_id))
                 .flex_1()
@@ -1738,7 +1767,12 @@ impl MocieApp {
                 .overflow_y_scroll()
                 .p(padding)
                 .child(div().w_full().max_w(px(1180.)).mx_auto().child(inner)),
-        )
+            enter_id,
+            &theme,
+            window,
+            theme.motion_tokens().duration_normal,
+            theme.motion_tokens().distance_medium,
+        ))
     }
 
     #[allow(dead_code)]
@@ -1774,7 +1808,7 @@ impl MocieApp {
                         .justify_end()
                         .gap_2()
                         .child(
-                            Button::new("projects-settings")
+                            button("projects-settings")
                                 .ghost()
                                 .icon(IconName::Settings)
                                 .label(if compact { "" } else { "设置" })
@@ -1783,7 +1817,7 @@ impl MocieApp {
                                 })),
                         )
                         .child(
-                            Button::new("projects-add")
+                            button("projects-add")
                                 .primary()
                                 .icon(IconName::Plus)
                                 .label("添加项目")
@@ -1832,7 +1866,7 @@ impl MocieApp {
                             ),
                     )
                     .child(
-                        Button::new("empty-add-user")
+                        button("empty-add-user")
                             .primary()
                             .icon(IconName::Plus)
                             .label("添加 Jenkins 用户")
@@ -1937,7 +1971,7 @@ impl MocieApp {
                             .child(format!("「{}」下还没有项目", active_user.display_name())),
                     )
                     .child(
-                        Button::new("empty-list-add-project")
+                        button("empty-list-add-project")
                             .primary()
                             .small()
                             .icon(IconName::Plus)
@@ -2095,10 +2129,13 @@ impl MocieApp {
                     .child(detail),
             );
 
-        let mut publish_button = Button::new(SharedString::from(format!("publish-{id}")))
+        let mut publish_button = button(SharedString::from(format!("publish-{id}")))
             .primary()
             .label(if publishing { "发布中…" } else { "发布" })
-            .disabled(!credentials_ready || publishing);
+            .disabled(!credentials_ready || publishing)
+            .when(!credentials_ready || publishing, |this| {
+                this.cursor_default()
+            });
         publish_button = if publishing {
             publish_button.loading(true)
         } else {
@@ -2114,7 +2151,7 @@ impl MocieApp {
         let mut actions = h_flex().items_center().gap_2().child(publish_button);
         if let Some(job_url) = job_url.clone() {
             actions = actions.child(
-                Button::new(SharedString::from(format!("open-{id}")))
+                button(SharedString::from(format!("open-{id}")))
                     .ghost()
                     .small()
                     .icon(IconName::ExternalLink)
@@ -2123,7 +2160,7 @@ impl MocieApp {
             );
         }
         actions = actions.child(
-            Button::new(SharedString::from(format!("more-{id}")))
+            button(SharedString::from(format!("more-{id}")))
                 .ghost()
                 .small()
                 .icon(IconName::Ellipsis)
@@ -2216,7 +2253,7 @@ impl MocieApp {
     fn render_project_detail(
         &self,
         project: &ProjectModel,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = cx.theme().clone();
@@ -2284,7 +2321,7 @@ impl MocieApp {
                         ),
                 )
                 .child(
-                    Button::new(SharedString::from(format!("detail-more-{id}")))
+                    button(SharedString::from(format!("detail-more-{id}")))
                         .ghost()
                         .icon(IconName::Ellipsis)
                         .tooltip("更多操作")
@@ -2331,7 +2368,7 @@ impl MocieApp {
                 h_flex()
                     .gap_2()
                     .child(
-                        Button::new("open-job")
+                        button("open-job")
                             .outline()
                             .small()
                             .icon(IconName::ExternalLink)
@@ -2342,7 +2379,7 @@ impl MocieApp {
                             }),
                     )
                     .child(
-                        Button::new("copy-job")
+                        button("copy-job")
                             .ghost()
                             .small()
                             .icon(IconName::Copy)
@@ -2383,7 +2420,7 @@ impl MocieApp {
                             .child("发布参数"),
                     )
                     .child(
-                        Button::new(SharedString::from(format!("edit-params-{id}")))
+                        button(SharedString::from(format!("edit-params-{id}")))
                             .ghost()
                             .small()
                             .label("编辑参数")
@@ -2422,7 +2459,7 @@ impl MocieApp {
                             let choices = parameter.choices.clone();
                             let project_id = SharedString::from(project.id.clone());
                             let parameter_name = SharedString::from(parameter.name.clone());
-                            Button::new(SharedString::from(format!(
+                            button(SharedString::from(format!(
                                 "detail-param-{}-{}",
                                 project.id, parameter.name
                             )))
@@ -2471,10 +2508,13 @@ impl MocieApp {
             )
         };
 
-        let mut publish_button = Button::new(SharedString::from(format!("publish-{id}")))
+        let mut publish_button = button(SharedString::from(format!("publish-{id}")))
             .primary()
             .label(if publishing { "发布中…" } else { "发布" })
-            .disabled(!credentials_ready || publishing);
+            .disabled(!credentials_ready || publishing)
+            .when(!credentials_ready || publishing, |this| {
+                this.cursor_default()
+            });
         publish_button = if publishing {
             publish_button.loading(true)
         } else {
@@ -2538,7 +2578,7 @@ impl MocieApp {
             );
 
         let mut publish_panel = if let Some(state) = &publish_state {
-            publish_panel.child(self.render_publish_state(state, cx))
+            publish_panel.child(self.render_publish_state(state, window, cx))
         } else if let Some(last_build) = &project.last_build {
             publish_panel.child(self.render_last_build(last_build, cx))
         } else {
@@ -2565,7 +2605,7 @@ impl MocieApp {
 
         if !credentials_ready {
             publish_panel = publish_panel.child(
-                Button::new("go-settings")
+                button("go-settings")
                     .link()
                     .label("补全用户的域名和 Token")
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -2587,6 +2627,7 @@ impl MocieApp {
     fn render_publish_state(
         &self,
         state: &PublishState,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme().clone();
@@ -2674,7 +2715,7 @@ impl MocieApp {
         if let Some(url) = &state.build_url {
             let url = url.clone();
             content = content.child(
-                Button::new("open-running-build")
+                button("open-running-build")
                     .outline()
                     .small()
                     .icon(IconName::ExternalLink)
@@ -2683,7 +2724,18 @@ impl MocieApp {
             );
         }
 
-        content
+        fade_rise_in(
+            content,
+            SharedString::from(format!(
+                "publish-enter-{:?}-{}",
+                state.phase,
+                state.build_number.unwrap_or_default()
+            )),
+            &theme,
+            window,
+            theme.motion_tokens().duration_fast,
+            theme.motion_tokens().distance_short,
+        )
     }
 
     fn render_last_build(&self, build: &LastBuild, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2745,7 +2797,7 @@ impl MocieApp {
         if !build.url.is_empty() {
             let url = build.url.clone();
             row = row.child(
-                Button::new("open-last-build")
+                button("open-last-build")
                     .outline()
                     .small()
                     .icon(IconName::ExternalLink)
@@ -2792,7 +2844,7 @@ impl MocieApp {
                             .child("还没有 Jenkins 用户。项目必须绑定一个用户才能发布。"),
                     )
                     .child(
-                        Button::new("add-user-from-project-form")
+                        button("add-user-from-project-form")
                             .primary()
                             .small()
                             .icon(IconName::Plus)
@@ -2822,6 +2874,8 @@ impl MocieApp {
                         .px_3()
                         .py_2()
                         .cursor_pointer()
+                        .hover(|this| this.border_color(color))
+                        .active(|this| this.opacity(0.85))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.selected_user_id = Some(user_id.clone());
                             if this.auto_project_name {
@@ -2901,7 +2955,7 @@ impl MocieApp {
             ),
             ParameterState::Error(error) => (error.to_string(), theme.danger),
         };
-        let mut fetch_button = Button::new("fetch-parameters")
+        let mut fetch_button = button("fetch-parameters")
             .outline()
             .icon(IconName::RefreshCw)
             .label(if matches!(self.parameter_state, ParameterState::Ready) {
@@ -2910,6 +2964,10 @@ impl MocieApp {
                 "读取 Jenkins 参数"
             })
             .disabled(matches!(self.parameter_state, ParameterState::Loading))
+            .when(
+                matches!(self.parameter_state, ParameterState::Loading),
+                |this| this.cursor_default(),
+            )
             .on_click(cx.listener(|this, _, window, cx| {
                 this.fetch_parameters(window, cx);
             }));
@@ -2988,26 +3046,23 @@ impl MocieApp {
                         let choices = parameter.choices.clone();
                         let action_name = SharedString::from(parameter.name.clone());
                         Field::new().label(label).child(
-                            Button::new(SharedString::from(format!(
-                                "parameter-{}",
-                                parameter.name
-                            )))
-                            .w_full()
-                            .outline()
-                            .label(parameter.value.clone())
-                            .dropdown_caret(true)
-                            .dropdown_menu(move |menu, _, _| {
-                                let mut menu = menu;
-                                for value in &choices {
-                                    menu = menu.item(PopupMenuItem::new(value.clone()).action(
-                                        Box::new(SelectParameterAction {
-                                            name: action_name.clone(),
-                                            value: SharedString::from(value.clone()),
-                                        }),
-                                    ));
-                                }
-                                menu
-                            }),
+                            button(SharedString::from(format!("parameter-{}", parameter.name)))
+                                .w_full()
+                                .outline()
+                                .label(parameter.value.clone())
+                                .dropdown_caret(true)
+                                .dropdown_menu(move |menu, _, _| {
+                                    let mut menu = menu;
+                                    for value in &choices {
+                                        menu = menu.item(PopupMenuItem::new(value.clone()).action(
+                                            Box::new(SelectParameterAction {
+                                                name: action_name.clone(),
+                                                value: SharedString::from(value.clone()),
+                                            }),
+                                        ));
+                                    }
+                                    menu
+                                }),
                         )
                     }
                     DraftParameterKind::Text | DraftParameterKind::Password => {
@@ -3046,7 +3101,7 @@ impl MocieApp {
                 .justify_end()
                 .gap_2()
                 .child(
-                    Button::new("cancel-project-form")
+                    button("cancel-project-form")
                         .label("取消")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.screen = Screen::Projects;
@@ -3055,7 +3110,7 @@ impl MocieApp {
                         })),
                 )
                 .child(
-                    Button::new("save-project")
+                    button("save-project")
                         .primary()
                         .label(if editing {
                             "保存修改"
@@ -3082,7 +3137,7 @@ impl MocieApp {
                             )),
                     )
                     .child(
-                        Button::new("back-from-form")
+                        button("back-from-form")
                             .ghost()
                             .icon(IconName::ChevronLeft)
                             .label("返回")
@@ -3144,7 +3199,7 @@ impl MocieApp {
                         .child("还没有 Jenkins 用户。每个项目都必须绑定一个用户。"),
                 )
                 .child(
-                    Button::new("settings-add-first-user")
+                    button("settings-add-first-user")
                         .primary()
                         .icon(IconName::Plus)
                         .label("添加 Jenkins 用户")
@@ -3225,7 +3280,7 @@ impl MocieApp {
                                 ),
                         )
                         .child(
-                            Button::new(SharedString::from(format!("edit-user-{user_id}")))
+                            button(SharedString::from(format!("edit-user-{user_id}")))
                                 .ghost()
                                 .small()
                                 .label("编辑")
@@ -3237,7 +3292,7 @@ impl MocieApp {
                                 })),
                         )
                         .child(
-                            Button::new(SharedString::from(format!("delete-user-{user_id}")))
+                            button(SharedString::from(format!("delete-user-{user_id}")))
                                 .ghost()
                                 .danger()
                                 .small()
@@ -3282,7 +3337,7 @@ impl MocieApp {
                         h_flex()
                             .gap_2()
                             .child(
-                                Button::new("settings-back-to-projects")
+                                button("settings-back-to-projects")
                                     .ghost()
                                     .icon(IconName::ChevronLeft)
                                     .label("返回项目")
@@ -3292,7 +3347,7 @@ impl MocieApp {
                                     })),
                             )
                             .child(
-                                Button::new("settings-add-user")
+                                button("settings-add-user")
                                     .primary()
                                     .icon(IconName::Plus)
                                     .label("添加用户")
@@ -3331,7 +3386,7 @@ impl MocieApp {
                         ),
                     )
                     .child(
-                        Button::new("copy-config-path")
+                        button("copy-config-path")
                             .ghost()
                             .small()
                             .icon(IconName::Copy)
@@ -3376,7 +3431,7 @@ impl MocieApp {
                         .child(format!("获取 API Token：{url} → API Token")),
                 )
                 .child(
-                    Button::new("open-token-config-from-user-form")
+                    button("open-token-config-from-user-form")
                         .link()
                         .small()
                         .icon(IconName::ExternalLink)
@@ -3411,6 +3466,14 @@ impl MocieApp {
                         theme.border
                     })
                     .cursor_pointer()
+                    .hover(|this| {
+                        this.border_color(if selected {
+                            theme.foreground
+                        } else {
+                            theme.foreground.opacity(0.55)
+                        })
+                    })
+                    .active(|this| this.opacity(0.85))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.user_color = next.clone();
                         cx.notify();
@@ -3484,7 +3547,7 @@ impl MocieApp {
                 .justify_end()
                 .gap_2()
                 .child(
-                    Button::new("cancel-user-form")
+                    button("cancel-user-form")
                         .label("取消")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.screen = Screen::Settings;
@@ -3493,7 +3556,7 @@ impl MocieApp {
                         })),
                 )
                 .child(
-                    Button::new("save-user")
+                    button("save-user")
                         .primary()
                         .label(if editing {
                             "保存修改"
@@ -3525,7 +3588,7 @@ impl MocieApp {
                             ),
                     )
                     .child(
-                        Button::new("back-from-user-form")
+                        button("back-from-user-form")
                             .ghost()
                             .icon(IconName::ChevronLeft)
                             .label("返回")
@@ -3568,6 +3631,44 @@ impl Render for MocieApp {
                 .child(self.render_content(window, cx)),
         )
     }
+}
+
+/// Every button in Mocie uses the pointing-hand cursor.
+///
+/// GPUI Kit's `Button` deliberately uses the default arrow except for
+/// link/text variants, so route all buttons through here instead of
+/// `Button::new` to keep the cursor (and future button defaults) consistent.
+/// Disabled or loading buttons override this back to `cursor_default` at
+/// their call site.
+fn button(id: impl Into<ElementId>) -> Button {
+    Button::new(id).cursor_pointer()
+}
+
+/// One-shot entrance: fade in while rising `distance` into place.
+///
+/// Timing and easing come from the theme's motion tokens. The animation ID
+/// is the caller's stable element identity, so re-renders do not restart it,
+/// while a new ID (screen change, new notice, publish phase…) replays it.
+/// GPUI renders the end state immediately when reduced motion is on.
+fn fade_rise_in<E>(
+    element: E,
+    id: SharedString,
+    theme: &Theme,
+    window: &Window,
+    duration: Duration,
+    distance: Rems,
+) -> AnimationElement<E>
+where
+    E: Styled + IntoElement + 'static,
+{
+    let motion = theme.motion_tokens();
+    let easing = motion.easing_enter.clone();
+    let rise = distance.to_pixels(window.rem_size());
+    element.with_animation(
+        id,
+        Animation::new(duration).with_easing(move |delta| easing.sample(delta)),
+        move |element, delta| element.opacity(delta).mt(rise * (1. - delta)),
+    )
 }
 
 fn user_color(hex: &str) -> Hsla {
