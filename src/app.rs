@@ -2673,8 +2673,6 @@ impl MocieApp {
             );
         }
 
-        root = root.child(job_card);
-
         if !project.parameters.is_empty() {
             let mut parameter_card = card(&theme).gap_3().child(
                 h_flex()
@@ -2889,7 +2887,9 @@ impl MocieApp {
                 .child("Token 只保存在本机；构建状态每 2 秒轮询一次。"),
         );
 
-        root.child(publish_panel)
+        // The Job address is reference info, so its card goes last, after
+        // the publish panel.
+        root.child(publish_panel).child(job_card)
     }
 
     fn render_publish_state(
