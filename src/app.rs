@@ -2978,6 +2978,42 @@ impl MocieApp {
                 );
             }
             root = root.child(parameter_card);
+        } else {
+            // No saved parameters: without this card the detail page
+            // shows no place to choose anything, and Publish goes
+            // straight to buildWithParameters with only RELEASE_ENV.
+            root = root.child(
+                card(&theme)
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(theme.muted_foreground)
+                            .child("发布参数"),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(format!(
+                                "还没有保存的 Jenkins 参数，发布时会只带默认分支 RELEASE_ENV={branch}。读取参数后可在这里选择分支和环境。"
+                            )),
+                    )
+                    .child(
+                        button("setup-parameters")
+                            .outline()
+                            .small()
+                            .icon(IconName::RefreshCw)
+                            .label("读取并设置参数")
+                            .on_click(cx.listener({
+                                let id = id.clone();
+                                move |this, _, window, cx| {
+                                    this.start_edit_project(id.clone(), window, cx);
+                                }
+                            })),
+                    ),
+            );
         }
 
         let parameter_count = project.parameters.len();

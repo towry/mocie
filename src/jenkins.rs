@@ -789,6 +789,9 @@ fn trigger_error(error: ureq::Error) -> ApiError {
                     "请确认该用户有构建权限、Token 有效且 CSRF 配置允许 API 调用",
                 ),
                 404 => "找不到这个 Jenkins Job（HTTP 404），请检查 Job 连接。".to_string(),
+                500 => format!(
+                    "Jenkins 在处理构建请求时出错（HTTP 500）。常见原因是参数值校验不过（如分支不存在，或格式与 Jenkins 参数列表不一致），也可能是 Jenkins 连不上 Git 仓库；请把详情里的 Logging ID 发给 Jenkins 管理员，在服务日志里按这个 ID 查具体原因。{snippet}"
+                ),
                 _ => format!("Jenkins 返回 HTTP {status}。{snippet}"),
             };
             ApiError::new(message)
