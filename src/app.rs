@@ -1082,6 +1082,8 @@ impl MocieApp {
                 run_parameters.push((project.branch_parameter.clone(), project.branch.clone()));
             }
         }
+        let saved_branch_parameter = project.branch_parameter.clone();
+        let saved_branch = project.branch.clone();
         self.publish_states.insert(
             id.clone(),
             PublishState {
@@ -1100,6 +1102,44 @@ impl MocieApp {
         cx.notify();
 
         let task = cx.spawn_in(window, async move |this, cx| {
+            // Refresh definitions from Jenkins first so the submitted
+            // parameters match what the web UI would send. A saved
+            // value Jenkins no longer offers aborts here with a clear
+            // message instead of failing the trigger with an opaque
+            // server 500; a failed refresh falls back to saved values.
+            let _ = this.update(cx, |this, cx| {
+                this.set_publish_message(&task_id, "正在读取 Jenkins 参数…".to_string(), cx);
+            });
+            let fetch_job_url = job_url.clone();
+            let fetch_user = username.clone();
+            let fetch_token = token.clone();
+            let fetched = cx
+                .background_spawn(async move {
+                    jenkins::fetch_job_parameters(&fetch_job_url, &fetch_user, &fetch_token)
+                })
+                .await;
+            if let Ok(fetched) = fetched {
+                match jenkins::resolve_publish_parameters(
+                    &run_parameters,
+                    &saved_branch_parameter,
+                    &saved_branch,
+                    &fetched,
+                ) {
+                    Ok(resolved) => {
+                        run_parameters = resolved;
+                        let _ = this.update(cx, |this, cx| {
+                            this.apply_refreshed_parameters(&task_id, fetched, cx);
+                        });
+                    }
+                    Err(problem) => {
+                        let _ = this.update(cx, |this, cx| {
+                            this.finish_publish(&task_id, PublishPhase::Failure, problem, None, cx);
+                        });
+                        return;
+                    }
+                }
+            }
+
             let trigger_job_url = job_url.clone();
             let trigger_parameters = run_parameters.clone();
             let trigger_user = username.clone();
@@ -1430,6 +1470,51 @@ impl MocieApp {
         )));
         cx.notify();
         true
+    }
+
+    /// Persist freshly fetched definitions after a publish-time refresh:
+    /// choices and defaults come from Jenkins, previously saved values
+    /// are kept where present. The next `finish_publish` save writes
+    /// this to disk along with the build result.
+    fn apply_refreshed_parameters(
+        &mut self,
+        id: &str,
+        fetched: jenkins::JobParameters,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(project) = self.config.project_mut(id) {
+            let saved: HashMap<String, String> = project
+                .parameters
+                .iter()
+                .map(|parameter| (parameter.name.clone(), parameter.value.clone()))
+                .collect();
+            project.parameters = fetched
+                .parameters
+                .iter()
+                .map(|definition| ProjectParameter {
+                    name: definition.name.clone(),
+                    value: saved
+                        .get(&definition.name)
+                        .filter(|value| !value.is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| definition.default_value.clone()),
+                    choices: definition.choices.clone(),
+                })
+                .collect();
+            if let Some(branch_parameter) = &fetched.branch_parameter {
+                project.branch_parameter = branch_parameter.clone();
+            }
+            if let Some(branch) = project
+                .parameters
+                .iter()
+                .find(|parameter| parameter.name == project.branch_parameter)
+                .map(|parameter| parameter.value.clone())
+                .filter(|value| !value.is_empty())
+            {
+                project.branch = branch;
+            }
+        }
+        cx.notify();
     }
 
     /// Load the last build's complete console log into the publish panel
