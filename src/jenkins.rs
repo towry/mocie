@@ -1,9 +1,10 @@
 use std::fmt;
+use std::io::Read as _;
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use percent_encoding::percent_decode_str;
+use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde_json::Value;
 use url::Url;
 
@@ -210,6 +211,11 @@ pub struct PollState {
     queue_url: String,
     build_number: Option<u64>,
     build_url: Option<String>,
+    /// Byte offset into the build's console log, as reported by
+    /// `logText/progressiveText` in its `X-Text-Size` header.
+    log_offset: u64,
+    /// Set once Jenkins reports no more log data (`X-More-Data` absent).
+    log_done: bool,
 }
 
 impl PollState {
@@ -218,6 +224,18 @@ impl PollState {
             queue_url: queue_url.into(),
             build_number: None,
             build_url: None,
+            log_offset: 0,
+            log_done: false,
+        }
+    }
+
+    fn for_build(build_url: impl Into<String>) -> Self {
+        Self {
+            queue_url: String::new(),
+            build_number: None,
+            build_url: Some(build_url.into()),
+            log_offset: 0,
+            log_done: false,
         }
     }
 }
@@ -230,6 +248,9 @@ pub enum PollUpdate {
     Building {
         number: u64,
         url: String,
+        /// Console output fetched since the previous poll (empty when the
+        /// log fetch failed transiently or nothing new was written).
+        log: String,
     },
     Finished {
         number: u64,
@@ -237,6 +258,8 @@ pub enum PollUpdate {
         url: String,
         timestamp_ms: i64,
         duration_ms: Option<u64>,
+        /// Remaining console output drained after the build ended.
+        log: String,
     },
 }
 
@@ -292,20 +315,7 @@ pub fn fetch_job_parameters(
             let mut choices = if is_git {
                 definition
                     .get("allValueItems")
-                    .and_then(|items| items.get("values"))
-                    .and_then(Value::as_array)
-                    .map(|values| {
-                        values
-                            .iter()
-                            .filter_map(|value| {
-                                value
-                                    .get("value")
-                                    .and_then(Value::as_str)
-                                    .or_else(|| value.get("name").and_then(Value::as_str))
-                                    .map(str::to_string)
-                            })
-                            .collect()
-                    })
+                    .map(choice_values_from)
                     .unwrap_or_default()
             } else {
                 definition
@@ -319,6 +329,13 @@ pub fn fetch_job_parameters(
                     })
                     .unwrap_or_default()
             };
+            if is_git && choices.is_empty() {
+                // Git Parameter versions before 0.9.19 do not export
+                // allValueItems at all; their descriptor fill endpoint
+                // (present in every version, and what the Jenkins UI
+                // itself calls) is the only way to list values.
+                choices = fetch_git_parameter_values(&agent, &auth, &parsed.url, name);
+            }
             if parameter_type.contains("BooleanParameter") && choices.is_empty() {
                 choices = vec!["true".to_string(), "false".to_string()];
             }
@@ -372,6 +389,64 @@ fn value_as_string(value: &Value) -> Option<String> {
     }
 }
 
+/// Extract choice labels from any of the shapes Jenkins plugins have
+/// used for value lists: a bare array, an object wrapping one under
+/// "values" (ItemsErrorModel) or "data" (ListBoxModel fill responses).
+/// Entries may be plain strings or {name, value} objects; the submitted
+/// value wins, mirroring dropdown behavior in the Jenkins UI.
+fn choice_values_from(value: &Value) -> Vec<String> {
+    let entries: Vec<&Value> = match value {
+        Value::Array(items) => items.iter().collect(),
+        Value::Object(_) => value
+            .get("values")
+            .or_else(|| value.get("data"))
+            .and_then(Value::as_array)
+            .map(|items| items.iter().collect())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    entries
+        .into_iter()
+        .filter_map(|entry| match entry {
+            Value::String(text) => Some(text.clone()),
+            Value::Object(_) => entry
+                .get("value")
+                .and_then(value_as_string)
+                .or_else(|| entry.get("name").and_then(value_as_string)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Ask a Git Parameter definition for its current values through the
+/// descriptor fill endpoint the Jenkins UI itself uses. Returns no
+/// choices when the endpoint is unreachable or reports listing errors
+/// (the caller then falls back to manual entry).
+fn fetch_git_parameter_values(
+    agent: &ureq::Agent,
+    auth: &str,
+    job_url: &str,
+    parameter_name: &str,
+) -> Vec<String> {
+    let encoded = utf8_percent_encode(parameter_name, NON_ALPHANUMERIC);
+    let endpoint = format!(
+        "{}/descriptor/net.uaznia.lukanus.hudson.plugins.gitparameter.GitParameterDefinition/fillValueItems?param={}",
+        job_url.trim_end_matches('/'),
+        encoded
+    );
+    let Ok(value) = get_json(agent, &endpoint, auth) else {
+        return Vec::new();
+    };
+    let listing_failed = value
+        .get("errors")
+        .and_then(Value::as_array)
+        .is_some_and(|errors| !errors.is_empty());
+    if listing_failed {
+        return Vec::new();
+    }
+    choice_values_from(&value)
+}
+
 pub fn trigger(
     job_url: &str,
     parameters: &[(&str, &str)],
@@ -401,7 +476,10 @@ pub fn trigger(
         .map(str::to_string)
         .ok_or_else(|| ApiError::new("Jenkins 接受了请求，但没有返回队列地址，无法跟踪构建状态"))?;
 
-    Ok(resolve_location(&parsed.origin, job_url, &location))
+    Ok(rewrite_origin(
+        &resolve_location(&parsed.origin, job_url, &location),
+        &parsed.origin,
+    ))
 }
 
 pub fn poll_once(state: &mut PollState, username: &str, token: &str) -> ApiResult<PollUpdate> {
@@ -432,12 +510,17 @@ pub fn poll_once(state: &mut PollState, username: &str, token: &str) -> ApiResul
                 .get("url")
                 .and_then(Value::as_str)
                 .ok_or_else(|| ApiError::new("Jenkins 队列没有返回构建地址"))?;
-            let build_url = format!("{}/", url.trim_end_matches('/'));
+            let rewritten = origin_of(&state.queue_url)
+                .map(|origin| rewrite_origin(url, &origin))
+                .unwrap_or_else(|| url.to_string());
+            let build_url = format!("{}/", rewritten.trim_end_matches('/'));
             state.build_number = Some(number);
             state.build_url = Some(build_url.clone());
+            let log = poll_log_best_effort(&agent, &auth, state);
             return Ok(PollUpdate::Building {
                 number,
                 url: build_url,
+                log,
             });
         }
 
@@ -478,9 +561,11 @@ pub fn poll_once(state: &mut PollState, username: &str, token: &str) -> ApiResul
         .unwrap_or(false);
 
     if building {
+        let log = poll_log_best_effort(&agent, &auth, state);
         return Ok(PollUpdate::Building {
             number,
             url: build_url,
+            log,
         });
     }
 
@@ -495,16 +580,152 @@ pub fn poll_once(state: &mut PollState, username: &str, token: &str) -> ApiResul
         .and_then(Value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| build_url.clone());
+    let url = origin_of(&build_url)
+        .map(|origin| rewrite_origin(&url, &origin))
+        .unwrap_or(url);
     let timestamp_ms = value.get("timestamp").and_then(Value::as_i64).unwrap_or(0);
     let duration_ms = value.get("duration").and_then(Value::as_u64);
 
+    let log = drain_log_remaining(&agent, &auth, state);
     Ok(PollUpdate::Finished {
         number,
         result,
         url,
         timestamp_ms,
         duration_ms,
+        log,
     })
+}
+
+struct LogChunk {
+    text: String,
+    more_data: bool,
+}
+
+/// Fetch the next chunk of a build's console output via
+/// `logText/progressiveText?start=<offset>`. Advances `state.log_offset`
+/// from the `X-Text-Size` response header (raw log byte offset) and marks
+/// the log done once Jenkins stops sending `X-More-Data: true`.
+fn fetch_log_chunk(agent: &ureq::Agent, auth: &str, state: &mut PollState) -> ApiResult<LogChunk> {
+    let build_url = state
+        .build_url
+        .clone()
+        .ok_or_else(|| ApiError::new("还没有构建地址，无法读取日志"))?;
+    let base = format!("{}/", build_url.trim_end_matches('/'));
+    let endpoint = format!("{}logText/progressiveText?start={}", base, state.log_offset);
+
+    let response = agent
+        .get(&endpoint)
+        .set("Authorization", auth)
+        .set("Accept", "text/plain")
+        .call()
+        .map_err(log_error)?;
+    let more_data = response
+        .header("X-More-Data")
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"));
+    let text_size = response
+        .header("X-Text-Size")
+        .and_then(|value| value.trim().parse::<u64>().ok());
+
+    let mut bytes = Vec::new();
+    response
+        .into_reader()
+        .read_to_end(&mut bytes)
+        .map_err(|error| ApiError::new(format!("读取 Jenkins 日志失败：{error}")))?;
+
+    state.log_offset = text_size
+        .filter(|size| *size >= state.log_offset)
+        .unwrap_or(state.log_offset + bytes.len() as u64);
+    if !more_data {
+        state.log_done = true;
+    }
+    Ok(LogChunk {
+        text: String::from_utf8_lossy(&bytes).into_owned(),
+        more_data,
+    })
+}
+
+/// One best-effort log fetch for a still-running build. A failed fetch
+/// returns no text and leaves the offset untouched, so the next poll
+/// retries the same chunk instead of failing the whole status poll.
+fn poll_log_best_effort(agent: &ureq::Agent, auth: &str, state: &mut PollState) -> String {
+    if state.log_done || state.build_url.is_none() {
+        return String::new();
+    }
+    match fetch_log_chunk(agent, auth, state) {
+        Ok(chunk) => chunk.text,
+        Err(_) => String::new(),
+    }
+}
+
+/// After a build ends, keep fetching until Jenkins reports no more data
+/// so the tail of the log is not lost.
+fn drain_log_remaining(agent: &ureq::Agent, auth: &str, state: &mut PollState) -> String {
+    let mut text = String::new();
+    for _ in 0..16 {
+        if state.log_done {
+            break;
+        }
+        match fetch_log_chunk(agent, auth, state) {
+            Ok(chunk) => {
+                let empty = chunk.text.is_empty();
+                text.push_str(&chunk.text);
+                if !chunk.more_data || empty {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    text
+}
+
+/// Fetch a finished build's complete console log from byte 0. Used to
+/// show the last build's log after the app restarted.
+pub fn fetch_complete_log(build_url: &str, username: &str, token: &str) -> ApiResult<String> {
+    let agent = build_agent();
+    let auth = auth_header(username, token);
+    let mut state = PollState::for_build(build_url);
+    let mut text = String::new();
+    // A completed build normally arrives in one chunk; the iteration and
+    // size caps only guard against a server that keeps claiming more
+    // data without ever finishing.
+    for _ in 0..512 {
+        if state.log_done {
+            break;
+        }
+        let chunk = fetch_log_chunk(&agent, &auth, &mut state)?;
+        text.push_str(&chunk.text);
+        if text.len() >= 16 * 1024 * 1024 {
+            break;
+        }
+    }
+    Ok(text)
+}
+
+fn log_error(error: ureq::Error) -> ApiError {
+    match error {
+        ureq::Error::Status(status, response) => {
+            let context = error_context(response);
+            let snippet = &context.snippet;
+            let message = match status {
+                401 => format!("Jenkins 认证失败（HTTP 401），请检查用户名和 API Token。{snippet}"),
+                403 => status_forbidden(
+                    "日志读取",
+                    snippet,
+                    context.authenticated_as.as_deref(),
+                    context.required_permission.as_deref(),
+                    "请检查用户名、API Token 和该用户的读取权限",
+                ),
+                404 => "Jenkins 找不到这次构建的日志，可能已被清理或构建地址不对。".to_string(),
+                _ => format!("Jenkins 日志读取失败（HTTP {status}）。{snippet}"),
+            };
+            ApiError::new(message)
+        }
+        ureq::Error::Transport(transport) => {
+            ApiError::new(format!("连接 Jenkins 失败：{transport}"))
+        }
+    }
 }
 
 fn build_agent() -> ureq::Agent {
@@ -556,10 +777,17 @@ fn get_json(agent: &ureq::Agent, endpoint: &str, auth: &str) -> ApiResult<Value>
 fn trigger_error(error: ureq::Error) -> ApiError {
     match error {
         ureq::Error::Status(status, response) => {
-            let snippet = response_snippet(response);
+            let context = error_context(response);
+            let snippet = &context.snippet;
             let message = match status {
                 401 => "Jenkins 认证失败（HTTP 401），请检查用户名和 API Token。".to_string(),
-                403 => "Jenkins 拒绝了构建请求（HTTP 403），请确认该用户有构建权限、Token 有效且 CSRF 配置允许 API 调用。".to_string(),
+                403 => status_forbidden(
+                    "构建请求",
+                    snippet,
+                    context.authenticated_as.as_deref(),
+                    context.required_permission.as_deref(),
+                    "请确认该用户有构建权限、Token 有效且 CSRF 配置允许 API 调用",
+                ),
                 404 => "找不到这个 Jenkins Job（HTTP 404），请检查 Job 连接。".to_string(),
                 _ => format!("Jenkins 返回 HTTP {status}。{snippet}"),
             };
@@ -574,10 +802,16 @@ fn trigger_error(error: ureq::Error) -> ApiError {
 fn request_error(error: ureq::Error) -> ApiError {
     match error {
         ureq::Error::Status(status, response) => {
-            let snippet = response_snippet(response);
+            let context = error_context(response);
+            let snippet = &context.snippet;
             let message = match status {
-                401 | 403 => format!(
-                    "Jenkins 拒绝了状态查询（HTTP {status}），请检查用户名和 API Token。{snippet}"
+                401 => format!("Jenkins 认证失败（HTTP 401），请检查用户名和 API Token。{snippet}"),
+                403 => status_forbidden(
+                    "状态查询",
+                    snippet,
+                    context.authenticated_as.as_deref(),
+                    context.required_permission.as_deref(),
+                    "请检查用户名、API Token 和该用户的读取权限",
                 ),
                 404 => "Jenkins 找不到队列或构建信息，可能已被清理；请到 Jenkins 查看结果。"
                     .to_string(),
@@ -591,11 +825,110 @@ fn request_error(error: ureq::Error) -> ApiError {
     }
 }
 
+/// Actionable guidance for the two 403 bodies Jenkins commonly returns to
+/// API clients, recognized from the (already length-capped) response
+/// snippet. Returns None for any other forbidden reason.
+fn forbidden_hint(
+    snippet: &str,
+    authenticated_as: Option<&str>,
+    required_permission: Option<&str>,
+) -> Option<String> {
+    if authenticated_as == Some("anonymous") {
+        return Some(
+            "Jenkins 认为这个请求没有带有效凭证（以匿名身份到达）。请确认用户名和 API Token 填对了，并检查 Jenkins 地址是否会跳转到别的域名（跳转时 Authorization 头可能被去掉）"
+                .to_string(),
+        );
+    }
+    if required_permission == Some("hudson.model.Hudson.Read")
+        || snippet.contains("Overall/Read")
+        || snippet.contains("Hudson.Read")
+    {
+        return Some(
+            "当前 Token 用户缺少 Overall/Read 权限。请管理员直接给该用户授予 Overall/Read（只授予「Authenticated Users」组时，API Token 调用可能拿不到该组权限），并确认它对这个 Job 有读取权限"
+                .to_string(),
+        );
+    }
+    if let Some(required) = required_permission
+        && required.ends_with(".Read")
+    {
+        return Some(format!(
+            "当前 Token 用户缺少 {required} 权限，请管理员给该用户授予这个权限（Overall/Read 不要只授予用户组）"
+        ));
+    }
+    if snippet.contains("No valid crumb") {
+        return Some(
+            "Jenkins 要求请求携带有效的 CSRF crumb。请确认配置里填的是 API Token 而不是登录密码（API Token 调用在现代 Jenkins 上免 crumb）"
+                .to_string(),
+        );
+    }
+    None
+}
+
+fn status_forbidden(
+    action: &str,
+    snippet: &str,
+    authenticated_as: Option<&str>,
+    required_permission: Option<&str>,
+    fallback: &str,
+) -> String {
+    let mut message = match forbidden_hint(snippet, authenticated_as, required_permission) {
+        Some(hint) => format!("Jenkins 拒绝了{action}（HTTP 403）：{hint}"),
+        None => format!("Jenkins 拒绝了{action}（HTTP 403），{fallback}"),
+    };
+    if let Some(identity) = authenticated_as {
+        message.push_str(&format!("（Jenkins 认出的身份：{identity}）"));
+    }
+    if let Some(required) = required_permission {
+        message.push_str(&format!("（要求的权限：{required}）"));
+    }
+    message.push_str(&format!("。{snippet}"));
+    message
+}
+
+/// Jenkins' 403 pages carry the decisive detail in an HTML comment
+/// (which permission was needed), so comment text is kept alongside the
+/// visible text instead of being stripped with the tags.
+fn html_comments(input: &str) -> String {
+    let mut comments = String::new();
+    let mut rest = input;
+    while let Some(start) = rest.find("<!--") {
+        let after = &rest[start + 4..];
+        let Some(end) = after.find("-->") else {
+            break;
+        };
+        comments.push(' ');
+        comments.push_str(&after[..end]);
+        rest = &after[end + 3..];
+    }
+    comments
+}
+
+/// What Jenkins told us about a failed request: the body snippet plus the
+/// identity/permission headers its error responses carry.
+struct ErrorContext {
+    snippet: String,
+    authenticated_as: Option<String>,
+    required_permission: Option<String>,
+}
+
+fn error_context(response: ureq::Response) -> ErrorContext {
+    let authenticated_as = response
+        .header("X-You-Are-Authenticated-As")
+        .map(str::to_string);
+    let required_permission = response.header("X-Required-Permission").map(str::to_string);
+    let snippet = response_snippet(response);
+    ErrorContext {
+        snippet,
+        authenticated_as,
+        required_permission,
+    }
+}
+
 fn response_snippet(response: ureq::Response) -> String {
     let body = response.into_string().unwrap_or_default();
-    let text = strip_html(&body);
+    let text = format!("{} {}", strip_html(&body), html_comments(&body));
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let snippet: String = collapsed.chars().take(220).collect();
+    let snippet: String = collapsed.chars().take(400).collect();
     if snippet.is_empty() {
         String::new()
     } else {
@@ -621,6 +954,37 @@ fn strip_html(input: &str) -> String {
         }
     }
     output
+}
+
+fn origin_of(url: &str) -> Option<String> {
+    Url::parse(url)
+        .ok()
+        .map(|parsed| parsed.origin().ascii_serialization())
+}
+
+/// Point a Jenkins-returned URL back at the origin the user configured.
+///
+/// Behind a reverse proxy, the queue `Location` and the `executable.url`
+/// in API responses often carry Jenkins' internal scheme/host (its
+/// configured root URL), which differs from the address the user
+/// configured and successfully triggered the build through. Following
+/// those links as-is can drop the Authorization header (cross-host
+/// redirect) or land on a virtual host that treats the request as
+/// anonymous, surfacing as a bare 403 "Authentication required" on
+/// status polls while triggering worked. The configured origin is the
+/// one that demonstrably works, so keep only the returned path.
+fn rewrite_origin(url: &str, origin: &str) -> String {
+    let (Ok(mut parsed), Ok(origin_parsed)) = (Url::parse(url), Url::parse(origin)) else {
+        return url.to_string();
+    };
+    let Some(host) = origin_parsed.host_str() else {
+        return url.to_string();
+    };
+    if parsed.set_scheme(origin_parsed.scheme()).is_err() || parsed.set_host(Some(host)).is_err() {
+        return url.to_string();
+    }
+    let _ = parsed.set_port(origin_parsed.port());
+    parsed.to_string()
 }
 
 fn resolve_location(origin: &str, job_url: &str, location: &str) -> String {
@@ -787,7 +1151,11 @@ mod tests {
                 MockResponse::json(200, crumb_body),
                 MockResponse::empty(201).header("Location", format!("{base}/queue/item/42/")),
                 MockResponse::json(200, queue_body),
+                MockResponse::text(200, "line1\n")
+                    .header("X-Text-Size", "6")
+                    .header("X-More-Data", "true"),
                 MockResponse::json(200, build_body),
+                MockResponse::text(200, "line2\n").header("X-Text-Size", "12"),
             ],
         );
 
@@ -806,7 +1174,8 @@ mod tests {
             first,
             PollUpdate::Building {
                 number: 7,
-                url: build_url.clone()
+                url: build_url.clone(),
+                log: "line1\n".to_string(),
             }
         );
 
@@ -818,18 +1187,20 @@ mod tests {
                 url,
                 timestamp_ms,
                 duration_ms,
+                log,
             } => {
                 assert_eq!(number, 7);
                 assert_eq!(result, "SUCCESS");
                 assert_eq!(url, build_url);
                 assert_eq!(timestamp_ms, 1_700_000_000_000);
                 assert_eq!(duration_ms, Some(45_000));
+                assert_eq!(log, "line2\n");
             }
             other => panic!("expected finished, got {other:?}"),
         }
 
         let requests = server.finish();
-        assert_eq!(requests.len(), 4);
+        assert_eq!(requests.len(), 6);
         assert_eq!(requests[0].method, "GET");
         assert_eq!(requests[0].path, "/crumbIssuer/api/json");
 
@@ -852,8 +1223,376 @@ mod tests {
         );
         assert_eq!(
             requests[3].path,
+            "/view/team/job/demo/7/logText/progressiveText?start=0"
+        );
+        assert_eq!(
+            requests[3].headers.get("authorization"),
+            Some(&expected_auth)
+        );
+        assert_eq!(
+            requests[4].path,
             "/view/team/job/demo/7/api/json?tree=number,building,result,url,timestamp,duration"
         );
+        assert_eq!(
+            requests[5].path,
+            "/view/team/job/demo/7/logText/progressiveText?start=6"
+        );
+    }
+
+    #[test]
+    fn fetches_complete_log_in_progressive_chunks() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let build_url = format!("{base}/job/demo/9/");
+
+        let server = MockServer::spawn(
+            listener,
+            vec![
+                MockResponse::text(200, "aaaa")
+                    .header("X-Text-Size", "4")
+                    .header("X-More-Data", "true"),
+                MockResponse::text(200, "bbbb").header("X-Text-Size", "8"),
+            ],
+        );
+
+        let log = fetch_complete_log(&build_url, "alice", "token-123").unwrap();
+        assert_eq!(log, "aaaabbbb");
+
+        let requests = server.finish();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0].path,
+            "/job/demo/9/logText/progressiveText?start=0"
+        );
+        assert_eq!(
+            requests[1].path,
+            "/job/demo/9/logText/progressiveText?start=4"
+        );
+    }
+
+    #[test]
+    fn log_fetch_failure_does_not_fail_build_poll() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let build_url = format!("{base}/job/demo/3/");
+        let queue_body = format!(
+            r#"{{"executable":{{"number":3,"url":"{build_url}"}},"why":null,"cancelled":false}}"#
+        );
+
+        let server = MockServer::spawn(
+            listener,
+            vec![
+                MockResponse::json(200, queue_body),
+                MockResponse::empty(500),
+            ],
+        );
+
+        let mut state = PollState::new(format!("{base}/queue/item/1/"));
+        let update = poll_once(&mut state, "alice", "token-123").unwrap();
+        assert_eq!(
+            update,
+            PollUpdate::Building {
+                number: 3,
+                url: build_url,
+                log: String::new(),
+            }
+        );
+
+        let requests = server.finish();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[1].path,
+            "/job/demo/3/logText/progressiveText?start=0"
+        );
+    }
+
+    #[test]
+    fn forbidden_hint_recognizes_jenkins_error_bodies() {
+        let overall = forbidden_hint(
+            "详情：alice is missing the Overall/Read permission",
+            None,
+            None,
+        )
+        .expect("overall/read hint");
+        assert!(overall.contains("Overall/Read"));
+
+        let crumb = forbidden_hint("No valid crumb was included in the request", None, None)
+            .expect("crumb hint");
+        assert!(crumb.contains("crumb"));
+
+        assert_eq!(
+            forbidden_hint("some other forbidden page", None, None),
+            None
+        );
+        assert_eq!(forbidden_hint("", None, None), None);
+    }
+
+    #[test]
+    fn forbidden_hint_reads_identity_and_required_permission_headers() {
+        // Authenticated but not authorized: Jenkins names the missing
+        // permission in a header even when the visible body only says
+        // "Authentication required".
+        let overall = forbidden_hint(
+            "详情：Authentication required",
+            Some("alice"),
+            Some("hudson.model.Hudson.Read"),
+        )
+        .expect("header-derived overall/read hint");
+        assert!(overall.contains("Overall/Read"));
+
+        // Credentials never arrived.
+        let anonymous = forbidden_hint(
+            "详情：Authentication required",
+            Some("anonymous"),
+            Some("hudson.model.Hudson.Read"),
+        )
+        .expect("anonymous hint");
+        assert!(anonymous.contains("匿名"));
+
+        let item_read =
+            forbidden_hint("", Some("alice"), Some("hudson.model.Item.Read")).expect("item hint");
+        assert!(item_read.contains("hudson.model.Item.Read"));
+    }
+
+    #[test]
+    fn html_comments_keep_the_permission_jenkins_only_writes_in_a_comment() {
+        let body = "<html><title>Authentication required</title>\
+            <!-- Permission you need to have (but didn't): hudson.model.Hudson.Read --></html>";
+        let comments = html_comments(body);
+        assert!(comments.contains("Hudson.Read"), "{comments}");
+        assert!(forbidden_hint(&comments, None, None).is_some());
+    }
+
+    #[test]
+    fn status_poll_403_names_missing_permission_from_response_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+
+        let server = MockServer::spawn(
+            listener,
+            vec![
+                MockResponse::empty(403)
+                    .header("X-You-Are-Authenticated-As", "alice")
+                    .header("X-Required-Permission", "hudson.model.Hudson.Read"),
+            ],
+        );
+
+        let mut state = PollState::new(format!("{base}/queue/item/1/"));
+        let error = poll_once(&mut state, "alice", "token-123").unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("Overall/Read"), "{message}");
+        assert!(message.contains("alice"), "{message}");
+
+        server.finish();
+    }
+
+    #[test]
+    fn rewrite_origin_replaces_scheme_host_and_port() {
+        assert_eq!(
+            rewrite_origin(
+                "http://10.0.0.5:8080/queue/item/42/",
+                "https://ci.example.com"
+            ),
+            "https://ci.example.com/queue/item/42/"
+        );
+        assert_eq!(
+            rewrite_origin(
+                "https://ci.example.com:8443/job/x/7/",
+                "https://ci.example.com"
+            ),
+            "https://ci.example.com/job/x/7/"
+        );
+        assert_eq!(
+            rewrite_origin("http://10.0.0.5/job/x/", "https://ci.example.com:8443"),
+            "https://ci.example.com:8443/job/x/"
+        );
+        assert_eq!(
+            rewrite_origin("https://ci.example.com/job/x/", "https://ci.example.com"),
+            "https://ci.example.com/job/x/"
+        );
+        assert_eq!(
+            rewrite_origin("not a url", "https://ci.example.com"),
+            "not a url"
+        );
+    }
+
+    #[test]
+    fn trigger_rewrites_internal_queue_location_to_configured_origin() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let job_url = format!("{base}/view/team/job/demo");
+
+        let server = MockServer::spawn(
+            listener,
+            vec![
+                MockResponse::json(
+                    200,
+                    r#"{"crumbRequestField":"Jenkins-Crumb","crumb":"abc123"}"#,
+                ),
+                MockResponse::empty(201).header("Location", "http://10.9.9.9:8080/queue/item/5/"),
+            ],
+        );
+
+        let queue_url = trigger(&job_url, &[], "alice", "token-123").unwrap();
+        assert_eq!(queue_url, format!("{base}/queue/item/5/"));
+
+        let requests = server.finish();
+        assert_eq!(requests.len(), 2);
+    }
+
+    #[test]
+    fn poll_rewrites_executable_url_to_queue_origin() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let queue_body = r#"{"executable":{"number":7,"url":"http://10.9.9.9:8080/job/demo/7/"},"why":null,"cancelled":false}"#;
+
+        let server = MockServer::spawn(
+            listener,
+            vec![
+                MockResponse::json(200, queue_body),
+                MockResponse::text(200, "hi\n").header("X-Text-Size", "3"),
+            ],
+        );
+
+        let mut state = PollState::new(format!("{base}/queue/item/3/"));
+        let update = poll_once(&mut state, "alice", "token-123").unwrap();
+        assert_eq!(
+            update,
+            PollUpdate::Building {
+                number: 7,
+                url: format!("{base}/job/demo/7/"),
+                log: "hi\n".to_string(),
+            }
+        );
+
+        let requests = server.finish();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[1].path,
+            "/job/demo/7/logText/progressiveText?start=0"
+        );
+    }
+
+    #[test]
+    fn choice_values_accept_every_plugin_shape() {
+        let wrapped = serde_json::json!({
+            "values": [
+                {"name": "shown-a", "value": "origin/a"},
+                {"name": "origin/b"},
+                "origin/c",
+                42
+            ],
+            "errors": []
+        });
+        assert_eq!(
+            choice_values_from(&wrapped),
+            vec!["origin/a", "origin/b", "origin/c"]
+        );
+
+        let bare_array = serde_json::json!([{"value": "x"}, "y"]);
+        assert_eq!(choice_values_from(&bare_array), vec!["x", "y"]);
+
+        let data_wrapped = serde_json::json!({"data": [{"name": "n1", "value": "v1"}]});
+        assert_eq!(choice_values_from(&data_wrapped), vec!["v1"]);
+
+        assert!(choice_values_from(&serde_json::json!(null)).is_empty());
+        assert!(choice_values_from(&serde_json::json!({"values": []})).is_empty());
+    }
+
+    #[test]
+    fn fetches_git_choices_via_fill_endpoint_when_plugin_exports_none() {
+        // Git Parameter < 0.9.19 (as on old Jenkins versions) exports no
+        // allValueItems; the descriptor fill endpoint is the only source.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let job_url = format!("{base}/view/team/job/demo");
+        let body = r#"{
+            "property": [{
+                "_class": "hudson.model.ParametersDefinitionProperty",
+                "parameterDefinitions": [
+                    {
+                        "_class": "net.uaznia.lukanus.hudson.plugins.gitparameter.GitParameterDefinition",
+                        "name": "branch",
+                        "type": "PT_BRANCH",
+                        "defaultParameterValue": {"value": "origin/main"}
+                    },
+                    {
+                        "_class": "hudson.model.ChoiceParameterDefinition",
+                        "name": "target_env",
+                        "type": "ChoiceParameterDefinition",
+                        "defaultParameterValue": {"value": "prod"},
+                        "choices": ["prod", "staging"]
+                    }
+                ]
+            }]
+        }"#;
+        let fill_body = r#"{
+            "values": [
+                {"name": "origin/dev", "value": "origin/dev"},
+                {"name": "origin/main", "value": "origin/main"}
+            ],
+            "errors": []
+        }"#;
+        let server = MockServer::spawn(
+            listener,
+            vec![
+                MockResponse::json(200, body),
+                MockResponse::json(200, fill_body),
+            ],
+        );
+
+        let parameters = fetch_job_parameters(&job_url, "alice", "token-123").unwrap();
+
+        assert_eq!(parameters.branch_parameter.as_deref(), Some("branch"));
+        assert_eq!(parameters.parameters.len(), 2);
+        assert!(parameters.parameters[0].is_git);
+        assert_eq!(
+            parameters.parameters[0].choices,
+            vec!["origin/dev", "origin/main"]
+        );
+        assert_eq!(parameters.parameters[1].choices, vec!["prod", "staging"]);
+
+        let requests = server.finish();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].path.starts_with("/view/team/job/demo/api/json"));
+        assert_eq!(
+            requests[1].path,
+            "/view/team/job/demo/descriptor/net.uaznia.lukanus.hudson.plugins.gitparameter.GitParameterDefinition/fillValueItems?param=branch"
+        );
+    }
+
+    #[test]
+    fn git_choices_stay_empty_when_fill_endpoint_reports_errors() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let job_url = format!("{base}/job/demo");
+        let body = r#"{
+            "property": [{
+                "_class": "hudson.model.ParametersDefinitionProperty",
+                "parameterDefinitions": [{
+                    "_class": "net.uaznia.lukanus.hudson.plugins.gitparameter.GitParameterDefinition",
+                    "name": "branch",
+                    "type": "PT_BRANCH",
+                    "defaultParameterValue": {"value": "origin/main"}
+                }]
+            }]
+        }"#;
+        let fill_body = r#"{
+            "values": [{"name": "origin/main", "value": "origin/main"}],
+            "errors": ["No Git repository configured"]
+        }"#;
+        let server = MockServer::spawn(
+            listener,
+            vec![
+                MockResponse::json(200, body),
+                MockResponse::json(200, fill_body),
+            ],
+        );
+
+        let parameters = fetch_job_parameters(&job_url, "alice", "token-123").unwrap();
+        assert!(parameters.parameters[0].choices.is_empty());
+
+        server.finish();
     }
 
     struct MockServer {
@@ -922,6 +1661,15 @@ mod tests {
                 status,
                 reason: "OK",
                 headers: vec![("Content-Type".into(), "application/json".into())],
+                body: body.into().into_bytes(),
+            }
+        }
+
+        fn text(status: u16, body: impl Into<String>) -> Self {
+            Self {
+                status,
+                reason: "OK",
+                headers: vec![("Content-Type".into(), "text/plain".into())],
                 body: body.into().into_bytes(),
             }
         }
