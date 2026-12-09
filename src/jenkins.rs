@@ -647,8 +647,11 @@ fn log_error(error: ureq::Error) -> ApiError {
         ureq::Error::Status(status, response) => {
             let snippet = response_snippet(response);
             let message = match status {
-                401 | 403 => format!(
-                    "Jenkins 拒绝了日志读取（HTTP {status}），请检查用户名和 API Token。{snippet}"
+                401 => format!("Jenkins 认证失败（HTTP 401），请检查用户名和 API Token。{snippet}"),
+                403 => status_forbidden(
+                    "日志读取",
+                    &snippet,
+                    "请检查用户名、API Token 和该用户的读取权限",
                 ),
                 404 => "Jenkins 找不到这次构建的日志，可能已被清理或构建地址不对。".to_string(),
                 _ => format!("Jenkins 日志读取失败（HTTP {status}）。{snippet}"),
@@ -713,7 +716,11 @@ fn trigger_error(error: ureq::Error) -> ApiError {
             let snippet = response_snippet(response);
             let message = match status {
                 401 => "Jenkins 认证失败（HTTP 401），请检查用户名和 API Token。".to_string(),
-                403 => "Jenkins 拒绝了构建请求（HTTP 403），请确认该用户有构建权限、Token 有效且 CSRF 配置允许 API 调用。".to_string(),
+                403 => status_forbidden(
+                    "构建请求",
+                    &snippet,
+                    "请确认该用户有构建权限、Token 有效且 CSRF 配置允许 API 调用",
+                ),
                 404 => "找不到这个 Jenkins Job（HTTP 404），请检查 Job 连接。".to_string(),
                 _ => format!("Jenkins 返回 HTTP {status}。{snippet}"),
             };
@@ -730,8 +737,11 @@ fn request_error(error: ureq::Error) -> ApiError {
         ureq::Error::Status(status, response) => {
             let snippet = response_snippet(response);
             let message = match status {
-                401 | 403 => format!(
-                    "Jenkins 拒绝了状态查询（HTTP {status}），请检查用户名和 API Token。{snippet}"
+                401 => format!("Jenkins 认证失败（HTTP 401），请检查用户名和 API Token。{snippet}"),
+                403 => status_forbidden(
+                    "状态查询",
+                    &snippet,
+                    "请检查用户名、API Token 和该用户的读取权限",
                 ),
                 404 => "Jenkins 找不到队列或构建信息，可能已被清理；请到 Jenkins 查看结果。"
                     .to_string(),
@@ -745,11 +755,35 @@ fn request_error(error: ureq::Error) -> ApiError {
     }
 }
 
+/// Actionable guidance for the two 403 bodies Jenkins commonly returns to
+/// API clients, recognized from the (already length-capped) response
+/// snippet. Returns None for any other forbidden reason.
+fn forbidden_hint(snippet: &str) -> Option<&'static str> {
+    if snippet.contains("Overall/Read") {
+        Some(
+            "当前 Token 用户缺少 Overall/Read 权限。请管理员直接给该用户授予 Overall/Read（只授予「Authenticated Users」组时，API Token 调用可能拿不到该组权限），并确认它对这个 Job 有读取权限",
+        )
+    } else if snippet.contains("No valid crumb") {
+        Some(
+            "Jenkins 要求请求携带有效的 CSRF crumb。请确认配置里填的是 API Token 而不是登录密码（API Token 调用在现代 Jenkins 上免 crumb）",
+        )
+    } else {
+        None
+    }
+}
+
+fn status_forbidden(action: &str, snippet: &str, fallback: &str) -> String {
+    match forbidden_hint(snippet) {
+        Some(hint) => format!("Jenkins 拒绝了{action}（HTTP 403）：{hint}。{snippet}"),
+        None => format!("Jenkins 拒绝了{action}（HTTP 403），{fallback}。{snippet}"),
+    }
+}
+
 fn response_snippet(response: ureq::Response) -> String {
     let body = response.into_string().unwrap_or_default();
     let text = strip_html(&body);
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let snippet: String = collapsed.chars().take(220).collect();
+    let snippet: String = collapsed.chars().take(400).collect();
     if snippet.is_empty() {
         String::new()
     } else {
@@ -1094,6 +1128,20 @@ mod tests {
             requests[1].path,
             "/job/demo/3/logText/progressiveText?start=0"
         );
+    }
+
+    #[test]
+    fn forbidden_hint_recognizes_jenkins_error_bodies() {
+        let overall = forbidden_hint("详情：alice is missing the Overall/Read permission")
+            .expect("overall/read hint");
+        assert!(overall.contains("Overall/Read"));
+
+        let crumb =
+            forbidden_hint("No valid crumb was included in the request").expect("crumb hint");
+        assert!(crumb.contains("crumb"));
+
+        assert_eq!(forbidden_hint("some other forbidden page"), None);
+        assert_eq!(forbidden_hint(""), None);
     }
 
     struct MockServer {
