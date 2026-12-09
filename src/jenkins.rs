@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use percent_encoding::percent_decode_str;
+use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde_json::Value;
 use url::Url;
 
@@ -315,20 +315,7 @@ pub fn fetch_job_parameters(
             let mut choices = if is_git {
                 definition
                     .get("allValueItems")
-                    .and_then(|items| items.get("values"))
-                    .and_then(Value::as_array)
-                    .map(|values| {
-                        values
-                            .iter()
-                            .filter_map(|value| {
-                                value
-                                    .get("value")
-                                    .and_then(Value::as_str)
-                                    .or_else(|| value.get("name").and_then(Value::as_str))
-                                    .map(str::to_string)
-                            })
-                            .collect()
-                    })
+                    .map(choice_values_from)
                     .unwrap_or_default()
             } else {
                 definition
@@ -342,6 +329,13 @@ pub fn fetch_job_parameters(
                     })
                     .unwrap_or_default()
             };
+            if is_git && choices.is_empty() {
+                // Git Parameter versions before 0.9.19 do not export
+                // allValueItems at all; their descriptor fill endpoint
+                // (present in every version, and what the Jenkins UI
+                // itself calls) is the only way to list values.
+                choices = fetch_git_parameter_values(&agent, &auth, &parsed.url, name);
+            }
             if parameter_type.contains("BooleanParameter") && choices.is_empty() {
                 choices = vec!["true".to_string(), "false".to_string()];
             }
@@ -393,6 +387,64 @@ fn value_as_string(value: &Value) -> Option<String> {
         Value::Number(value) => Some(value.to_string()),
         _ => None,
     }
+}
+
+/// Extract choice labels from any of the shapes Jenkins plugins have
+/// used for value lists: a bare array, an object wrapping one under
+/// "values" (ItemsErrorModel) or "data" (ListBoxModel fill responses).
+/// Entries may be plain strings or {name, value} objects; the submitted
+/// value wins, mirroring dropdown behavior in the Jenkins UI.
+fn choice_values_from(value: &Value) -> Vec<String> {
+    let entries: Vec<&Value> = match value {
+        Value::Array(items) => items.iter().collect(),
+        Value::Object(_) => value
+            .get("values")
+            .or_else(|| value.get("data"))
+            .and_then(Value::as_array)
+            .map(|items| items.iter().collect())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    entries
+        .into_iter()
+        .filter_map(|entry| match entry {
+            Value::String(text) => Some(text.clone()),
+            Value::Object(_) => entry
+                .get("value")
+                .and_then(value_as_string)
+                .or_else(|| entry.get("name").and_then(value_as_string)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Ask a Git Parameter definition for its current values through the
+/// descriptor fill endpoint the Jenkins UI itself uses. Returns no
+/// choices when the endpoint is unreachable or reports listing errors
+/// (the caller then falls back to manual entry).
+fn fetch_git_parameter_values(
+    agent: &ureq::Agent,
+    auth: &str,
+    job_url: &str,
+    parameter_name: &str,
+) -> Vec<String> {
+    let encoded = utf8_percent_encode(parameter_name, NON_ALPHANUMERIC);
+    let endpoint = format!(
+        "{}/descriptor/net.uaznia.lukanus.hudson.plugins.gitparameter.GitParameterDefinition/fillValueItems?param={}",
+        job_url.trim_end_matches('/'),
+        encoded
+    );
+    let Ok(value) = get_json(agent, &endpoint, auth) else {
+        return Vec::new();
+    };
+    let listing_failed = value
+        .get("errors")
+        .and_then(Value::as_array)
+        .is_some_and(|errors| !errors.is_empty());
+    if listing_failed {
+        return Vec::new();
+    }
+    choice_values_from(&value)
 }
 
 pub fn trigger(
@@ -1419,6 +1471,128 @@ mod tests {
             requests[1].path,
             "/job/demo/7/logText/progressiveText?start=0"
         );
+    }
+
+    #[test]
+    fn choice_values_accept_every_plugin_shape() {
+        let wrapped = serde_json::json!({
+            "values": [
+                {"name": "shown-a", "value": "origin/a"},
+                {"name": "origin/b"},
+                "origin/c",
+                42
+            ],
+            "errors": []
+        });
+        assert_eq!(
+            choice_values_from(&wrapped),
+            vec!["origin/a", "origin/b", "origin/c"]
+        );
+
+        let bare_array = serde_json::json!([{"value": "x"}, "y"]);
+        assert_eq!(choice_values_from(&bare_array), vec!["x", "y"]);
+
+        let data_wrapped = serde_json::json!({"data": [{"name": "n1", "value": "v1"}]});
+        assert_eq!(choice_values_from(&data_wrapped), vec!["v1"]);
+
+        assert!(choice_values_from(&serde_json::json!(null)).is_empty());
+        assert!(choice_values_from(&serde_json::json!({"values": []})).is_empty());
+    }
+
+    #[test]
+    fn fetches_git_choices_via_fill_endpoint_when_plugin_exports_none() {
+        // Git Parameter < 0.9.19 (as on old Jenkins versions) exports no
+        // allValueItems; the descriptor fill endpoint is the only source.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let job_url = format!("{base}/view/team/job/demo");
+        let body = r#"{
+            "property": [{
+                "_class": "hudson.model.ParametersDefinitionProperty",
+                "parameterDefinitions": [
+                    {
+                        "_class": "net.uaznia.lukanus.hudson.plugins.gitparameter.GitParameterDefinition",
+                        "name": "branch",
+                        "type": "PT_BRANCH",
+                        "defaultParameterValue": {"value": "origin/main"}
+                    },
+                    {
+                        "_class": "hudson.model.ChoiceParameterDefinition",
+                        "name": "target_env",
+                        "type": "ChoiceParameterDefinition",
+                        "defaultParameterValue": {"value": "prod"},
+                        "choices": ["prod", "staging"]
+                    }
+                ]
+            }]
+        }"#;
+        let fill_body = r#"{
+            "values": [
+                {"name": "origin/dev", "value": "origin/dev"},
+                {"name": "origin/main", "value": "origin/main"}
+            ],
+            "errors": []
+        }"#;
+        let server = MockServer::spawn(
+            listener,
+            vec![
+                MockResponse::json(200, body),
+                MockResponse::json(200, fill_body),
+            ],
+        );
+
+        let parameters = fetch_job_parameters(&job_url, "alice", "token-123").unwrap();
+
+        assert_eq!(parameters.branch_parameter.as_deref(), Some("branch"));
+        assert_eq!(parameters.parameters.len(), 2);
+        assert!(parameters.parameters[0].is_git);
+        assert_eq!(
+            parameters.parameters[0].choices,
+            vec!["origin/dev", "origin/main"]
+        );
+        assert_eq!(parameters.parameters[1].choices, vec!["prod", "staging"]);
+
+        let requests = server.finish();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].path.starts_with("/view/team/job/demo/api/json"));
+        assert_eq!(
+            requests[1].path,
+            "/view/team/job/demo/descriptor/net.uaznia.lukanus.hudson.plugins.gitparameter.GitParameterDefinition/fillValueItems?param=branch"
+        );
+    }
+
+    #[test]
+    fn git_choices_stay_empty_when_fill_endpoint_reports_errors() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let job_url = format!("{base}/job/demo");
+        let body = r#"{
+            "property": [{
+                "_class": "hudson.model.ParametersDefinitionProperty",
+                "parameterDefinitions": [{
+                    "_class": "net.uaznia.lukanus.hudson.plugins.gitparameter.GitParameterDefinition",
+                    "name": "branch",
+                    "type": "PT_BRANCH",
+                    "defaultParameterValue": {"value": "origin/main"}
+                }]
+            }]
+        }"#;
+        let fill_body = r#"{
+            "values": [{"name": "origin/main", "value": "origin/main"}],
+            "errors": ["No Git repository configured"]
+        }"#;
+        let server = MockServer::spawn(
+            listener,
+            vec![
+                MockResponse::json(200, body),
+                MockResponse::json(200, fill_body),
+            ],
+        );
+
+        let parameters = fetch_job_parameters(&job_url, "alice", "token-123").unwrap();
+        assert!(parameters.parameters[0].choices.is_empty());
+
+        server.finish();
     }
 
     struct MockServer {
