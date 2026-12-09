@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_BRANCH: &str = "sandbox";
@@ -330,6 +332,92 @@ impl Config {
     pub fn next_user_color(&self) -> String {
         next_user_color(self.users.len())
     }
+
+    /// JSON snapshot that is safe to share with colleagues: every user's
+    /// token is blanked, everything else (users, projects, parameters,
+    /// last builds) is unchanged. Legacy single-user settings, which only
+    /// exist before the first normalize, are dropped instead of exported.
+    pub fn export_json(&self) -> String {
+        let mut exported = self.clone();
+        for user in &mut exported.users {
+            user.token.clear();
+        }
+        exported.jenkins = None;
+        serde_json::to_string_pretty(&exported).expect("config always serializes")
+    }
+
+    /// Merge an imported config (typically an export with blank tokens)
+    /// into this one without clobbering anything already here.
+    ///
+    /// Imported users and projects always receive fresh ids, so importing
+    /// the same export twice — or into a machine that already has the
+    /// original config — cannot create id collisions. A user whose domain
+    /// and username already exist is reused as-is (its locally stored
+    /// token is kept), and a project already present under the resolved
+    /// user (same job path) is skipped. Projects pointing at a user the
+    /// import does not contain are skipped.
+    pub fn import_merge(&mut self, mut imported: Config) -> ImportSummary {
+        imported.normalize();
+        let mut summary = ImportSummary::default();
+        let mut user_ids: HashMap<String, String> = HashMap::new();
+
+        for mut user in imported.users {
+            let reused = if user.username.is_empty() {
+                None
+            } else {
+                self.users
+                    .iter()
+                    .find(|existing| {
+                        existing.domain == user.domain && existing.username == user.username
+                    })
+                    .map(|existing| existing.id.clone())
+            };
+            if let Some(existing_id) = reused {
+                user_ids.insert(user.id.clone(), existing_id);
+                summary.users_reused += 1;
+                continue;
+            }
+            let new_id = uuid::Uuid::new_v4().to_string();
+            user_ids.insert(user.id.clone(), new_id.clone());
+            user.id = new_id;
+            self.users.push(user);
+            summary.users_added += 1;
+        }
+
+        for mut project in imported.projects {
+            let Some(user_id) = user_ids.get(&project.user_id).cloned() else {
+                summary.projects_skipped += 1;
+                continue;
+            };
+            if !project.job_path.is_empty()
+                && self.projects.iter().any(|existing| {
+                    existing.user_id == user_id && existing.job_path == project.job_path
+                })
+            {
+                summary.projects_skipped += 1;
+                continue;
+            }
+            project.id = uuid::Uuid::new_v4().to_string();
+            project.user_id = user_id;
+            self.projects.push(project);
+            summary.projects_added += 1;
+        }
+
+        summary
+    }
+}
+
+/// What a single [`Config::import_merge`] call changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImportSummary {
+    pub users_added: usize,
+    /// Imported users matched an existing domain+username and were mapped
+    /// onto it instead of being duplicated.
+    pub users_reused: usize,
+    pub projects_added: usize,
+    /// Imported projects skipped as duplicates or because their user was
+    /// not part of the import.
+    pub projects_skipped: usize,
 }
 
 pub fn next_user_color(index: usize) -> String {
@@ -493,5 +581,182 @@ mod tests {
         assert_eq!(next_user_color(USER_COLORS.len()), "#4F8EF7");
         assert!(is_valid_hex_color("#22A06B"));
         assert!(!is_valid_hex_color("green"));
+    }
+
+    fn shareable_config() -> Config {
+        Config {
+            schema_version: 2,
+            users: vec![
+                JenkinsUser {
+                    id: "u1".into(),
+                    nickname: "Alice".into(),
+                    username: "alice".into(),
+                    token: "alice-secret-token".into(),
+                    domain: "https://one.example.com".into(),
+                    color: "#22A06B".into(),
+                },
+                JenkinsUser {
+                    id: "u2".into(),
+                    nickname: String::new(),
+                    username: "bob".into(),
+                    token: "bob-secret-token".into(),
+                    domain: "https://two.example.com".into(),
+                    color: "#E8823A".into(),
+                },
+            ],
+            projects: vec![Project {
+                id: "p1".into(),
+                user_id: "u1".into(),
+                job_path: "/job/web".into(),
+                name: "web".into(),
+                branch: "main".into(),
+                parameters: vec![ProjectParameter {
+                    name: "target_env".into(),
+                    value: "prod".into(),
+                    choices: vec!["prod".into(), "staging".into()],
+                }],
+                last_build: Some(LastBuild {
+                    number: 7,
+                    result: "SUCCESS".into(),
+                    url: "https://one.example.com/job/web/7".into(),
+                    timestamp_ms: 1_700_000_000_000,
+                    duration_ms: Some(42_000),
+                }),
+                ..Default::default()
+            }],
+            jenkins: Some(JenkinsSettings {
+                username: "legacy".into(),
+                token: "legacy-secret-token".into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn export_blanks_every_token_and_keeps_the_rest() {
+        let exported = shareable_config().export_json();
+
+        for token in [
+            "alice-secret-token",
+            "bob-secret-token",
+            "legacy-secret-token",
+        ] {
+            assert!(!exported.contains(token), "export leaked {token}");
+        }
+
+        let parsed: Config = serde_json::from_str(&exported).unwrap();
+        assert!(parsed.jenkins.is_none());
+        assert_eq!(parsed.users.len(), 2);
+        assert!(parsed.users.iter().all(|user| user.token.is_empty()));
+        assert_eq!(parsed.users[0].username, "alice");
+        assert_eq!(parsed.users[0].nickname, "Alice");
+        assert_eq!(parsed.users[0].domain, "https://one.example.com");
+        assert_eq!(parsed.users[1].username, "bob");
+        assert_eq!(parsed.projects.len(), 1);
+        assert_eq!(parsed.projects[0].job_path, "/job/web");
+        assert_eq!(parsed.projects[0].parameters[0].value, "prod");
+        assert_eq!(parsed.projects[0].last_build.as_ref().unwrap().number, 7);
+    }
+
+    #[test]
+    fn import_merge_remaps_ids_dedupes_and_keeps_local_tokens() {
+        let mut config = shareable_config();
+        config.jenkins = None;
+
+        let imported = Config {
+            // Same Alice (blank token, as exported) plus project p1 again,
+            // a new Carol with a project, and an orphan project.
+            users: vec![
+                JenkinsUser {
+                    id: "them-u1".into(),
+                    username: "alice".into(),
+                    token: String::new(),
+                    domain: "https://one.example.com".into(),
+                    ..Default::default()
+                },
+                JenkinsUser {
+                    id: "them-u2".into(),
+                    username: "carol".into(),
+                    token: String::new(),
+                    domain: "https://three.example.com".into(),
+                    ..Default::default()
+                },
+            ],
+            projects: vec![
+                Project {
+                    id: "them-p1".into(),
+                    user_id: "them-u1".into(),
+                    job_path: "/job/web".into(),
+                    ..Default::default()
+                },
+                Project {
+                    id: "them-p2".into(),
+                    user_id: "them-u2".into(),
+                    job_path: "/job/api".into(),
+                    ..Default::default()
+                },
+                Project {
+                    id: "them-p3".into(),
+                    user_id: "missing-user".into(),
+                    job_path: "/job/orphan".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let summary = config.import_merge(imported);
+
+        assert_eq!(
+            summary,
+            ImportSummary {
+                users_added: 1,
+                users_reused: 1,
+                projects_added: 1,
+                projects_skipped: 2,
+            }
+        );
+        assert_eq!(config.users.len(), 3);
+        // Alice was reused: her local token survives the import.
+        assert_eq!(config.users[0].token, "alice-secret-token");
+        let carol = config.users.iter().find(|u| u.username == "carol").unwrap();
+        assert!(carol.token.is_empty());
+        assert_ne!(carol.id, "them-u2");
+
+        assert_eq!(config.projects.len(), 2);
+        let api = config
+            .projects
+            .iter()
+            .find(|p| p.job_path == "/job/api")
+            .unwrap();
+        assert_eq!(api.user_id, carol.id);
+        assert_ne!(api.id, "them-p2");
+        assert!(
+            config
+                .projects
+                .iter()
+                .all(|p| p.id != "them-p1" && p.id != "them-p3")
+        );
+    }
+
+    #[test]
+    fn import_merge_of_own_export_changes_nothing() {
+        let mut config = shareable_config();
+        config.jenkins = None;
+        let exported: Config = serde_json::from_str(&config.export_json()).unwrap();
+
+        let summary = config.import_merge(exported);
+
+        assert_eq!(
+            summary,
+            ImportSummary {
+                users_added: 0,
+                users_reused: 2,
+                projects_added: 0,
+                projects_skipped: 1,
+            }
+        );
+        assert_eq!(config.users.len(), 2);
+        assert_eq!(config.projects.len(), 1);
+        assert_eq!(config.users[0].token, "alice-secret-token");
     }
 }

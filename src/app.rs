@@ -8,7 +8,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     form::{Field, Form},
     h_flex,
-    input::{Input, InputContentType, InputEvent, InputState},
+    input::{Input, InputContentType, InputEvent, InputState, Textarea, TextareaState},
     menu::{DropdownMenu as _, PopupMenuItem},
     spinner::Spinner,
     tag::Tag,
@@ -161,6 +161,7 @@ pub struct MocieApp {
     notice: Option<Notice>,
     form_error: Option<SharedString>,
     user_form_error: Option<SharedString>,
+    import_error: Option<SharedString>,
 
     user_username_input: Entity<InputState>,
     user_nickname_input: Entity<InputState>,
@@ -169,6 +170,7 @@ pub struct MocieApp {
     job_url_input: Entity<InputState>,
     project_name_input: Entity<InputState>,
     branch_input: Entity<InputState>,
+    import_input: Entity<TextareaState>,
     user_color: String,
 
     auto_project_name: bool,
@@ -219,6 +221,11 @@ impl MocieApp {
             InputState::new(window, cx)
                 .placeholder(DEFAULT_BRANCH)
                 .default_value(DEFAULT_BRANCH)
+        });
+        let import_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(10)
+                .placeholder("粘贴同事导出的配置 JSON（Token 为空）")
         });
 
         let mut subscriptions = Vec::new();
@@ -292,6 +299,7 @@ impl MocieApp {
             notice: warning.map(Notice::error),
             form_error: None,
             user_form_error: None,
+            import_error: None,
             user_username_input,
             user_nickname_input,
             user_domain_input,
@@ -299,6 +307,7 @@ impl MocieApp {
             job_url_input,
             project_name_input,
             branch_input,
+            import_input,
             user_color,
             auto_project_name: true,
             draft_parameters: Vec::new(),
@@ -1306,6 +1315,127 @@ impl MocieApp {
         self.screen = Screen::Settings;
         self.notice = None;
         cx.notify();
+    }
+
+    fn export_config(&mut self, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(self.config.export_json()));
+        self.notice = Some(Notice::success(
+            "已复制不含 Token 的配置，发给同事后提醒对方导入并补上自己的 Token",
+        ));
+        cx.notify();
+    }
+
+    fn open_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.import_error = None;
+        self.import_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+
+        let app = cx.entity();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let import_input = app.read(cx).import_input.clone();
+            let import_error = app.read(cx).import_error.clone();
+            let theme = cx.theme().clone();
+            dialog
+                .title("导入配置")
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child(
+                                    "粘贴同事导出的配置 JSON 并导入。已存在的用户和项目不会重复添加；导入用户的 Token 为空，补全自己的 Token 后即可发布。",
+                                ),
+                        )
+                        .child(Textarea::new(&import_input))
+                        .when_some(import_error, |this, error| {
+                            this.child(div().text_sm().text_color(theme.danger).child(error))
+                        }),
+                )
+                .footer({
+                    let app = app.clone();
+                    h_flex()
+                        .w_full()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            button("cancel-import")
+                                .label("取消")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            button("confirm-import")
+                                .primary()
+                                .label("导入")
+                                .on_click(move |_, window, cx| {
+                                    let imported =
+                                        app.update(cx, |this, cx| this.import_config(cx));
+                                    if imported {
+                                        window.close_dialog(cx);
+                                    }
+                                }),
+                        )
+                })
+        });
+    }
+
+    fn import_config(&mut self, cx: &mut Context<Self>) -> bool {
+        let raw = self.import_input.read(cx).value().to_string();
+        if raw.trim().is_empty() {
+            self.import_error = Some("还没有粘贴任何内容。".into());
+            cx.notify();
+            return false;
+        }
+        let imported: Config = match serde_json::from_str(&raw) {
+            Ok(config) => config,
+            Err(error) => {
+                self.import_error = Some(format!("JSON 解析失败：{error}").into());
+                cx.notify();
+                return false;
+            }
+        };
+        if imported.users.is_empty() && imported.projects.is_empty() {
+            self.import_error = Some("这份配置里没有用户或项目。".into());
+            cx.notify();
+            return false;
+        }
+
+        let summary = self.config.import_merge(imported);
+
+        let has_active_user = self
+            .active_user_id
+            .as_ref()
+            .is_some_and(|id| self.config.user(id).is_some());
+        if !has_active_user {
+            self.active_user_id = self.config.users.first().map(|user| user.id.clone());
+            self.selected_project_id = self
+                .config
+                .projects
+                .iter()
+                .find(|project| Some(&project.user_id) == self.active_user_id.as_ref())
+                .map(|project| project.id.clone());
+        }
+
+        if let Err(error) = store::save(&self.config_path, &self.config) {
+            self.import_error = Some(format!("导入已完成，但写入配置失败：{error}").into());
+            cx.notify();
+            return false;
+        }
+
+        self.import_error = None;
+        let skipped = summary.users_reused + summary.projects_skipped;
+        let skipped_note = if skipped > 0 {
+            format!("（跳过 {skipped} 个已存在的用户/项目）")
+        } else {
+            String::new()
+        };
+        self.notice = Some(Notice::success(format!(
+            "导入完成：新增 {} 个用户、{} 个项目{skipped_note}。新用户的 Token 为空，请在设置里补全。",
+            summary.users_added, summary.projects_added,
+        )));
+        cx.notify();
+        true
     }
 
     fn render_title_bar(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -3386,21 +3516,52 @@ impl MocieApp {
                         ),
                     )
                     .child(
-                        button("copy-config-path")
-                            .ghost()
-                            .small()
-                            .icon(IconName::Copy)
-                            .label("复制配置路径")
-                            .on_click(cx.listener({
-                                let config_path = config_path.clone();
-                                move |this, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        config_path.clone(),
-                                    ));
-                                    this.notice = Some(Notice::info("配置路径已复制"));
-                                    cx.notify();
-                                }
-                            })),
+                        div().text_xs().text_color(theme.muted_foreground).child(
+                            "导出会复制一份不含 Token 的配置 JSON；同事导入后补上各自的 Token 即可使用。",
+                        ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                button("copy-config-path")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Copy)
+                                    .label("复制配置路径")
+                                    .on_click(cx.listener({
+                                        let config_path = config_path.clone();
+                                        move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                config_path.clone(),
+                                            ));
+                                            this.notice =
+                                                Some(Notice::info("配置路径已复制"));
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                button("export-config")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::ArrowDown)
+                                    .label("导出配置（不含 Token）")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.export_config(cx);
+                                    })),
+                            )
+                            .child(
+                                button("import-config")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::ArrowUp)
+                                    .label("导入配置")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_import(window, cx);
+                                    })),
+                            ),
                     ),
             )
     }
