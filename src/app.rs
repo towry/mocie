@@ -2635,6 +2635,7 @@ impl MocieApp {
                                         .px_2()
                                         .py_0p5()
                                         .text_xs()
+                                        .font_semibold()
                                         .text_ellipsis()
                                         .child(branch.clone()),
                                 )
@@ -2779,6 +2780,7 @@ impl MocieApp {
                                 .flex_1()
                                 .min_w_0()
                                 .text_sm()
+                                .font_semibold()
                                 .text_ellipsis()
                                 .child(parameter.value.clone())
                                 .into_any_element()
@@ -2794,7 +2796,11 @@ impl MocieApp {
                             .min_w_0()
                             .outline()
                             .small()
-                            .label(parameter.value.clone())
+                            // Bold value (via a child, since Button labels
+                            // have no weight control) so the chosen
+                            // branch/env is hard to misread before publishing.
+                            .accessibility_label(parameter.value.clone())
+                            .child(div().font_semibold().child(parameter.value.clone()))
                             .dropdown_caret(true)
                             .dropdown_menu(move |menu, _, _| {
                                 let mut menu = menu;
