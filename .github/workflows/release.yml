@@ -3,7 +3,7 @@ name: Release
 # 打上 v* 格式的 tag（例如 v0.1.0）后自动构建 macOS 双架构包：
 #   - aarch64-apple-darwin（Apple Silicon）
 #   - x86_64-apple-darwin（Intel，本机交叉编译）
-# 产物是未签名、未公证的 Mocie.app 压缩包，附到对应的 GitHub Release。
+# 产物是仅 ad-hoc 签名、未公证的 Mocie.app 压缩包，附到对应的 GitHub Release。
 # 也可通过 workflow_dispatch 在 Actions 页手动触发一次构建（只生成
 # artifact，不发布 Release），用来先验证流程。
 on:
@@ -46,8 +46,9 @@ jobs:
         run: |
           set -euo pipefail
           BUNDLE="dist/Mocie.app"
-          mkdir -p "$BUNDLE/Contents/MacOS"
+          mkdir -p "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Resources"
           cp "target/${{ matrix.target }}/release/mocie" "$BUNDLE/Contents/MacOS/Mocie"
+          chmod +x "$BUNDLE/Contents/MacOS/Mocie"
           cat > "$BUNDLE/Contents/Info.plist" <<'PLIST'
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -79,8 +80,15 @@ jobs:
             VERSION="dev"
           fi
           sed -i '' "s/__VERSION__/$VERSION/g" "$BUNDLE/Contents/Info.plist"
+          plutil -lint "$BUNDLE/Contents/Info.plist"
+          # Ad-hoc sign so LaunchServices treats this as a normal app
+          # bundle (an unsigned bundle can fall back to being launched
+          # like a raw executable, e.g. through Terminal). Still not
+          # notarized: first launch needs right-click > Open.
+          codesign --force --deep --sign - "$BUNDLE"
+          codesign --verify --deep --strict "$BUNDLE"
           ARCHIVE="mocie-$VERSION-${{ matrix.target }}.zip"
-          ditto -c -k --keepParent "$BUNDLE" "$ARCHIVE"
+          (cd dist && ditto -c -k --keepParent "Mocie.app" "../$ARCHIVE")
           echo "ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
 
       - name: Upload artifact
