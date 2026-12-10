@@ -34,6 +34,14 @@ use crate::model::{
 };
 use crate::store;
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = mocie, no_json)]
+pub struct ShowAboutAction;
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = mocie, no_json)]
+pub struct QuitAppAction;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Screen {
     Projects,
@@ -1709,6 +1717,98 @@ impl MocieApp {
             )));
         }
         cx.notify();
+    }
+
+    fn on_about_action(
+        &mut self,
+        _: &ShowAboutAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_about(window, cx);
+    }
+
+    fn on_quit_app_action(
+        &mut self,
+        _: &QuitAppAction,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.quit();
+    }
+
+    fn open_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.open_dialog(cx, |dialog, _, cx| {
+            let theme = cx.theme().clone();
+            dialog
+                .title("关于 Mocie")
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .size_10()
+                                        .rounded_md()
+                                        .bg(theme.primary)
+                                        .text_color(theme.primary_foreground)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(Icon::new(IconName::SquareTerminal)),
+                                )
+                                .child(
+                                    v_flex()
+                                        .gap_0p5()
+                                        .child(div().text_lg().font_semibold().child("Mocie"))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(theme.muted_foreground)
+                                                .child(format!(
+                                                    "版本 {}",
+                                                    env!("CARGO_PKG_VERSION")
+                                                )),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div().text_sm().child(
+                                "Jenkins 发布助手：在桌面上触发构建，实时查看状态与控制台日志。",
+                            ),
+                        )
+                        .child(
+                            div().text_sm().text_color(theme.muted_foreground).child(
+                                "更新：前往 GitHub Releases 下载最新版本，解压后把 Mocie.app 拖到「应用程序」即可。",
+                            ),
+                        )
+                        .child(
+                            button("about-open-releases")
+                                .link()
+                                .icon(IconName::ExternalLink)
+                                .label("在浏览器打开下载页面")
+                                .on_click(|_, _, cx| {
+                                    cx.open_url("https://github.com/towry/mocie/releases");
+                                }),
+                        )
+                        .child(
+                            div().text_sm().text_color(theme.muted_foreground).child(
+                                "选择版本：Apple Silicon 芯片（M1/M2/M3/M4 等）下载 arm64（aarch64）包；Intel 芯片下载 x86_64 包。不确定时打开「关于本机」看芯片一栏：显示 Apple M… 是 arm64，显示 Intel 就是 x86_64。",
+                            ),
+                        ),
+                )
+                .footer(
+                    h_flex().w_full().justify_end().gap_2().child(
+                        button("close-about")
+                            .primary()
+                            .label("好")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    ),
+                )
+        });
     }
 
     fn open_settings(&mut self, cx: &mut Context<Self>) {
@@ -4196,6 +4296,16 @@ impl MocieApp {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_import(window, cx);
                                     })),
+                            )
+                            .child(
+                                button("about-mocie")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Info)
+                                    .label("关于")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_about(window, cx);
+                                    })),
                             ),
                     ),
             )
@@ -4409,7 +4519,9 @@ impl Render for MocieApp {
             .on_action(cx.listener(Self::on_edit_project_action))
             .on_action(cx.listener(Self::on_delete_project_action))
             .on_action(cx.listener(Self::on_select_parameter))
-            .on_action(cx.listener(Self::on_select_project_parameter));
+            .on_action(cx.listener(Self::on_select_project_parameter))
+            .on_action(cx.listener(Self::on_about_action))
+            .on_action(cx.listener(Self::on_quit_app_action));
 
         // macOS and Windows hide the native title bar for a custom one. Linux
         // keeps server-side decorations, so rendering ours there would stack
