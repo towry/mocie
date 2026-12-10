@@ -380,6 +380,27 @@ impl Config {
         projects
     }
 
+    /// Projects of one user filtered by a fuzzy search query (matching
+    /// project name, job path, and branch). Empty query preserves the
+    /// normal recency order; non-empty query ranks stronger matches first
+    /// and breaks ties by recency.
+    pub fn filter_projects_for_user(&self, user_id: &str, query: &str) -> Vec<&Project> {
+        let sorted = self.sorted_projects_for_user(user_id);
+        let query = query.trim();
+        if query.is_empty() {
+            return sorted;
+        }
+        let mut scored: Vec<(i32, usize, &Project)> = sorted
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, project)| {
+                project_fuzzy_score(project, query).map(|score| (score, index, project))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scored.into_iter().map(|(_, _, project)| project).collect()
+    }
+
     pub fn next_user_color(&self) -> String {
         next_user_color(self.users.len())
     }
@@ -470,6 +491,79 @@ pub struct ImportSummary {
     /// Imported projects skipped as duplicates or because their user was
     /// not part of the import.
     pub projects_skipped: usize,
+}
+
+/// Fuzzy match a single whitespace-free token against a candidate string.
+/// Returns `Some(score)` when every character of `token` appears in
+/// `candidate` in order (case-insensitive), favoring exact substrings,
+/// prefix/word-boundary matches, and consecutive character runs.
+pub fn fuzzy_match_token(token: &str, candidate: &str) -> Option<i32> {
+    let query_chars: Vec<char> = token.to_lowercase().chars().collect();
+    if query_chars.is_empty() {
+        return Some(0);
+    }
+    let cand_lower = candidate.to_lowercase();
+    let cand_chars: Vec<char> = cand_lower.chars().collect();
+
+    let mut qi = 0usize;
+    let mut score: i32 = 0;
+    let mut prev_match: Option<usize> = None;
+
+    for (ci, &ch) in cand_chars.iter().enumerate() {
+        if ch == query_chars[qi] {
+            score += 10;
+            if let Some(prev) = prev_match {
+                if ci == prev + 1 {
+                    score += 15;
+                } else {
+                    score -= (ci - prev - 1).min(10) as i32;
+                }
+            }
+            if ci == 0 || matches!(cand_chars[ci - 1], '-' | '_' | '/' | '.' | ' ') {
+                score += 20;
+            }
+            prev_match = Some(ci);
+            qi += 1;
+            if qi == query_chars.len() {
+                break;
+            }
+        }
+    }
+
+    if qi < query_chars.len() {
+        return None;
+    }
+
+    let token_lower = token.to_lowercase();
+    if let Some(pos) = cand_lower.find(&token_lower) {
+        score += 100;
+        if pos == 0 {
+            score += 30;
+        }
+    }
+
+    Some(score)
+}
+
+fn project_fuzzy_score(project: &Project, query: &str) -> Option<i32> {
+    let tokens: Vec<&str> = query.split_whitespace().collect();
+    if tokens.is_empty() {
+        return Some(0);
+    }
+
+    let mut total = 0;
+    for token in tokens {
+        let best = [
+            fuzzy_match_token(token, &project.name).map(|s| s + 50),
+            fuzzy_match_token(token, &project.job_path),
+            fuzzy_match_token(token, &project.branch),
+        ]
+        .into_iter()
+        .flatten()
+        .max()?;
+        total += best;
+    }
+    Some(total)
 }
 
 pub fn next_user_color(index: usize) -> String {
@@ -892,5 +986,82 @@ mod tests {
         config.active_user_id = Some("deleted-user".into());
         config.normalize();
         assert!(config.active_user_id.is_none());
+    }
+
+    #[test]
+    fn filter_projects_supports_fuzzy_initials_substring_and_multi_token() {
+        let config = Config {
+            users: vec![JenkinsUser {
+                id: "u1".into(),
+                username: "alice".into(),
+                domain: "https://one.example.com".into(),
+                ..Default::default()
+            }],
+            projects: vec![
+                Project {
+                    id: "p1".into(),
+                    user_id: "u1".into(),
+                    name: "order-api".into(),
+                    job_path: "/view/core/job/order-api".into(),
+                    branch: "sandbox".into(),
+                    created_at_ms: 100,
+                    ..Default::default()
+                },
+                Project {
+                    id: "p2".into(),
+                    user_id: "u1".into(),
+                    name: "payment-web".into(),
+                    job_path: "/view/core/job/payment-web".into(),
+                    branch: "prod".into(),
+                    created_at_ms: 200,
+                    ..Default::default()
+                },
+                Project {
+                    id: "p3".into(),
+                    user_id: "u1".into(),
+                    name: "order-admin".into(),
+                    job_path: "/view/ops/job/order-admin".into(),
+                    branch: "staging".into(),
+                    created_at_ms: 300,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Empty query preserves recency order.
+        let all: Vec<&str> = config
+            .filter_projects_for_user("u1", "   ")
+            .into_iter()
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(all, vec!["p3", "p2", "p1"]);
+
+        // Fuzzy subsequence ("oapi" -> "order-api").
+        let fuzzy: Vec<&str> = config
+            .filter_projects_for_user("u1", "oapi")
+            .into_iter()
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(fuzzy, vec!["p1"]);
+
+        // Case-insensitive multi-token across name + branch ("PAY prod").
+        let multi: Vec<&str> = config
+            .filter_projects_for_user("u1", "PAY prod")
+            .into_iter()
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(multi, vec!["p2"]);
+
+        // Exact substring matches rank cleanly.
+        let sub: Vec<&str> = config
+            .filter_projects_for_user("u1", "order")
+            .into_iter()
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(sub, vec!["p3", "p1"]);
+
+        // Unmatched query returns empty.
+        assert!(config.filter_projects_for_user("u1", "zzzz").is_empty());
     }
 }

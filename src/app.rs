@@ -213,6 +213,7 @@ pub struct MocieApp {
     branch_input: Entity<InputState>,
     import_input: Entity<TextareaState>,
     param_edit_input: Entity<InputState>,
+    project_search_input: Entity<InputState>,
     user_color: String,
 
     auto_project_name: bool,
@@ -278,6 +279,8 @@ impl MocieApp {
         });
         let param_edit_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入新的参数值"));
+        let project_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("筛选项目（支持模糊搜索）"));
 
         let mut subscriptions = Vec::new();
 
@@ -337,6 +340,13 @@ impl MocieApp {
                 }
             }),
         );
+        subscriptions.push(
+            cx.subscribe_in(&project_search_input, window, |_, _, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+        );
 
         Self {
             config,
@@ -362,6 +372,7 @@ impl MocieApp {
             branch_input,
             import_input,
             param_edit_input,
+            project_search_input,
             user_color,
             auto_project_name: true,
             no_parameters: false,
@@ -2266,15 +2277,60 @@ impl MocieApp {
             return root;
         };
 
+        let search_query = self
+            .project_search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let has_any_projects = self.config.user_project_count(&active_user.id) > 0;
+        if has_any_projects || !search_query.is_empty() {
+            root = root.child(
+                Input::new(&self.project_search_input)
+                    .cleanable(true)
+                    .small(),
+            );
+        }
+
         let mut list = v_flex()
             .id("mailbox-project-list")
             .flex_1()
             .min_h_0()
             .gap_2()
             .overflow_y_scroll();
-        let projects = self.config.sorted_projects_for_user(&active_user.id);
+        let projects = self
+            .config
+            .filter_projects_for_user(&active_user.id, &search_query);
 
-        if projects.is_empty() {
+        if projects.is_empty() && !search_query.is_empty() {
+            list = list.child(
+                v_flex()
+                    .gap_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.sidebar_border)
+                    .p_4()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("没有匹配「{search_query}」的项目。")),
+                    )
+                    .child(
+                        button("mailbox-clear-search")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Close)
+                            .label("清除筛选")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.project_search_input.update(cx, |state, cx| {
+                                    state.set_value("", window, cx);
+                                });
+                                cx.notify();
+                            })),
+                    ),
+            );
+        } else if projects.is_empty() {
             list = list.child(
                 v_flex()
                     .gap_2()
@@ -2691,9 +2747,18 @@ impl MocieApp {
             return root;
         };
 
+        let search_query = self
+            .project_search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
         let mut list = v_flex().w_full().gap_3();
         let mut count = 0;
-        for project in self.config.sorted_projects_for_user(&active_user.id) {
+        for project in self
+            .config
+            .filter_projects_for_user(&active_user.id, &search_query)
+        {
             count += 1;
             list = list.child(self.render_project_row(project, &active_user, compact, cx));
         }
