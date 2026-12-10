@@ -20,9 +20,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Action, Anchor, Animation, AnimationElement, AnimationExt as _, AppContext as _, Background,
     ClipboardItem, Context, Div, ElementId, Entity, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, Rems, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled, Subscription, SystemNotification, Task, Window, div, linear_color_stop,
-    linear_gradient, pulsating_between, px, rgb, white,
+    ParentElement as _, PathPromptOptions, Rems, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled, Subscription, SystemNotification, Task, Window, div,
+    linear_color_stop, linear_gradient, pulsating_between, px, rgb, white,
 };
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
@@ -236,12 +236,17 @@ impl MocieApp {
         cx: &mut Context<Self>,
     ) -> Self {
         config.normalize();
-        let active_user_id = config.users.first().map(|user| user.id.clone());
-        let selected_project_id = config
-            .projects
-            .iter()
-            .find(|project| Some(&project.user_id) == active_user_id.as_ref())
-            .map(|project| project.id.clone());
+        let active_user_id = config
+            .active_user_id
+            .clone()
+            .filter(|id| config.user(id).is_some())
+            .or_else(|| config.users.first().map(|user| user.id.clone()));
+        let selected_project_id = active_user_id.as_deref().and_then(|user_id| {
+            config
+                .sorted_projects_for_user(user_id)
+                .first()
+                .map(|project| project.id.clone())
+        });
         let user_color = config.next_user_color();
 
         let user_username_input =
@@ -369,6 +374,11 @@ impl MocieApp {
             log_scroll_handle: ScrollHandle::new(),
             _subscriptions: subscriptions,
         }
+    }
+
+    fn set_active_user(&mut self, user_id: Option<String>) {
+        self.active_user_id = user_id.clone();
+        self.config.active_user_id = user_id;
     }
 
     fn start_add_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -749,7 +759,7 @@ impl MocieApp {
             return;
         }
 
-        self.active_user_id = Some(user_id.clone());
+        self.set_active_user(Some(user_id.clone()));
         let saved_label;
         if let Some(id) = self.editing_project.clone() {
             if let Some(project) = self.config.project_mut(&id) {
@@ -873,12 +883,11 @@ impl MocieApp {
             format!("已添加用户「{display_name}」")
         };
 
-        self.active_user_id = Some(saved_user_id.clone());
+        self.set_active_user(Some(saved_user_id.clone()));
         self.selected_project_id = self
             .config
-            .projects
-            .iter()
-            .find(|project| project.user_id == saved_user_id)
+            .sorted_projects_for_user(&saved_user_id)
+            .first()
             .map(|project| project.id.clone());
         self.user_form_error = None;
         self.screen = Screen::Settings;
@@ -899,13 +908,14 @@ impl MocieApp {
             .unwrap_or_else(|| "用户".to_string());
         self.config.users.retain(|user| user.id != id);
         if self.active_user_id.as_deref() == Some(id) {
-            self.active_user_id = self.config.users.first().map(|user| user.id.clone());
-            self.selected_project_id = self
-                .config
-                .projects
-                .iter()
-                .find(|project| Some(&project.user_id) == self.active_user_id.as_ref())
-                .map(|project| project.id.clone());
+            let next_user_id = self.config.users.first().map(|user| user.id.clone());
+            self.set_active_user(next_user_id);
+            self.selected_project_id = self.active_user_id.as_deref().and_then(|user_id| {
+                self.config
+                    .sorted_projects_for_user(user_id)
+                    .first()
+                    .map(|project| project.id.clone())
+            });
         }
         self.notice = Some(Notice::success(format!("已删除用户「{name}」")));
         if let Err(error) = store::save(&self.config_path, &self.config) {
@@ -1719,25 +1729,7 @@ impl MocieApp {
         cx.notify();
     }
 
-    fn on_about_action(
-        &mut self,
-        _: &ShowAboutAction,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_about(window, cx);
-    }
-
-    fn on_quit_app_action(
-        &mut self,
-        _: &QuitAppAction,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        cx.quit();
-    }
-
-    fn open_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.open_dialog(cx, |dialog, _, cx| {
             let theme = cx.theme().clone();
             dialog
@@ -1818,11 +1810,95 @@ impl MocieApp {
     }
 
     fn export_config(&mut self, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(self.config.export_json()));
-        self.notice = Some(Notice::success(
-            "已复制不含 Token 的配置，发给同事后提醒对方导入并补上自己的 Token",
+        let json = self.config.export_json();
+        let default_dir = dirs::download_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let receiver = cx.prompt_for_new_path(&default_dir, Some("mocie-config.json"));
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = receiver.await else {
+                return;
+            };
+            let notice = match result {
+                Ok(Some(path)) => match std::fs::write(&path, json) {
+                    Ok(()) => Some(Notice::success(format!(
+                        "已导出不含 Token 的配置到 {}，发给同事后提醒对方导入并补上自己的 Token",
+                        path.display()
+                    ))),
+                    Err(error) => Some(Notice::error(format!("导出配置失败：{error}"))),
+                },
+                Ok(None) => None,
+                Err(error) => Some(Notice::error(format!("打开保存对话框失败：{error}"))),
+            };
+            if let Some(notice) = notice {
+                let _ = this.update(cx, |this, cx| {
+                    this.notice = Some(notice);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn send_test_notification(&mut self, cx: &mut Context<Self>) {
+        cx.show_system_notification(SystemNotification {
+            tag: SharedString::from("mocie-test"),
+            title: "Mocie 通知测试".into(),
+            body: "看到这条横幅说明系统通知已正常开启".into(),
+            actions: Vec::new(),
+        });
+        self.notice = Some(Notice::info(
+            "已发送测试通知；如果右上角没有弹出横幅，请点击「打开系统通知设置」确认 Mocie 已允许通知",
         ));
         cx.notify();
+    }
+
+    fn open_notification_settings(&self, cx: &mut Context<Self>) {
+        cx.open_url(
+            "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=app.mocie.Mocie",
+        );
+    }
+
+    fn pick_import_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择 Mocie 配置文件".into()),
+        });
+        let window_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = receiver.await else {
+                return;
+            };
+            let content = match result {
+                Ok(Some(paths)) => {
+                    let Some(path) = paths.into_iter().next() else {
+                        return;
+                    };
+                    std::fs::read_to_string(&path).map_err(|error| format!("读取文件失败：{error}"))
+                }
+                Ok(None) => return,
+                Err(error) => Err(format!("打开文件选择器失败：{error}")),
+            };
+            let _ = window_handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    match content {
+                        Ok(text) => {
+                            this.import_error = None;
+                            this.import_input.update(cx, |state, cx| {
+                                state.set_value(text, window, cx);
+                            });
+                        }
+                        Err(error) => {
+                            this.import_error = Some(error.into());
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
     }
 
     fn open_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1835,6 +1911,7 @@ impl MocieApp {
             let import_input = app.read(cx).import_input.clone();
             let import_error = app.read(cx).import_error.clone();
             let theme = cx.theme().clone();
+            let pick_app = app.clone();
             dialog
                 .title("导入配置")
                 .child(
@@ -1845,8 +1922,22 @@ impl MocieApp {
                                 .text_sm()
                                 .text_color(theme.muted_foreground)
                                 .child(
-                                    "粘贴同事导出的配置 JSON 并导入。已存在的用户和项目不会重复添加；导入用户的 Token 为空，补全自己的 Token 后即可发布。",
+                                    "选择同事导出的配置文件，或直接粘贴配置 JSON 后导入。已存在的用户和项目不会重复添加；导入用户的 Token 为空，补全自己的 Token 后即可发布。",
                                 ),
+                        )
+                        .child(
+                            h_flex().child(
+                                button("pick-import-file")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Folder)
+                                    .label("选择配置文件...")
+                                    .on_click(move |_, window, cx| {
+                                        pick_app.update(cx, |this, cx| {
+                                            this.pick_import_file(window, cx);
+                                        });
+                                    }),
+                            ),
                         )
                         .child(Textarea::new(&import_input))
                         .when_some(import_error, |this, error| {
@@ -1908,13 +1999,14 @@ impl MocieApp {
             .as_ref()
             .is_some_and(|id| self.config.user(id).is_some());
         if !has_active_user {
-            self.active_user_id = self.config.users.first().map(|user| user.id.clone());
-            self.selected_project_id = self
-                .config
-                .projects
-                .iter()
-                .find(|project| Some(&project.user_id) == self.active_user_id.as_ref())
-                .map(|project| project.id.clone());
+            let next_user_id = self.config.users.first().map(|user| user.id.clone());
+            self.set_active_user(next_user_id);
+            self.selected_project_id = self.active_user_id.as_deref().and_then(|user_id| {
+                self.config
+                    .sorted_projects_for_user(user_id)
+                    .first()
+                    .map(|project| project.id.clone())
+            });
         }
 
         if let Err(error) = store::save(&self.config_path, &self.config) {
@@ -2144,14 +2236,14 @@ impl MocieApp {
                     })
                     .active(|this| this.opacity(0.85))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.active_user_id = Some(user_id.clone());
+                        this.set_active_user(Some(user_id.clone()));
                         this.selected_project_id = this
                             .config
-                            .projects
-                            .iter()
-                            .find(|project| Some(&project.user_id) == this.active_user_id.as_ref())
+                            .sorted_projects_for_user(&user_id)
+                            .first()
                             .map(|project| project.id.clone());
                         this.screen = Screen::Projects;
+                        let _ = store::save(&this.config_path, &this.config);
                         cx.notify();
                     }))
                     .child(
@@ -2562,7 +2654,8 @@ impl MocieApp {
                     .px_3()
                     .py_1()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.active_user_id = Some(user_id.clone());
+                        this.set_active_user(Some(user_id.clone()));
+                        let _ = store::save(&this.config_path, &this.config);
                         cx.notify();
                     }))
                     .child(
@@ -4231,6 +4324,49 @@ impl MocieApp {
                             .items_center()
                             .gap_2()
                             .child(Icon::new(IconName::Info).small().text_color(theme.info))
+                            .child(div().text_sm().font_semibold().child("系统通知")),
+                    )
+                    .child(
+                        div().text_xs().text_color(theme.muted_foreground).child(
+                            "发布成功或失败时会弹出系统通知。如果收不到通知横幅，可先发送测试通知，或在系统设置中确认已开启 Mocie 的通知权限。",
+                        ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                button("test-notification")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Play)
+                                    .label("发送测试通知")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.send_test_notification(cx);
+                                    })),
+                            )
+                            .when(cfg!(target_os = "macos"), |this| {
+                                this.child(
+                                    button("open-notification-settings")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::ExternalLink)
+                                        .label("打开系统通知设置")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_notification_settings(cx);
+                                        })),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                card(&theme)
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(Icon::new(IconName::Info).small().text_color(theme.info))
                             .child(div().text_sm().font_semibold().child("本地存储")),
                     )
                     .child(
@@ -4252,7 +4388,7 @@ impl MocieApp {
                     )
                     .child(
                         div().text_xs().text_color(theme.muted_foreground).child(
-                            "导出会复制一份不含 Token 的配置 JSON；同事导入后补上各自的 Token 即可使用。",
+                            "导出会保存一份不含 Token 的配置 JSON 文件；同事导入后补上各自的 Token 即可使用。",
                         ),
                     )
                     .child(
@@ -4519,9 +4655,7 @@ impl Render for MocieApp {
             .on_action(cx.listener(Self::on_edit_project_action))
             .on_action(cx.listener(Self::on_delete_project_action))
             .on_action(cx.listener(Self::on_select_parameter))
-            .on_action(cx.listener(Self::on_select_project_parameter))
-            .on_action(cx.listener(Self::on_about_action))
-            .on_action(cx.listener(Self::on_quit_app_action));
+            .on_action(cx.listener(Self::on_select_project_parameter));
 
         // macOS and Windows hide the native title bar for a custom one. Linux
         // keeps server-side decorations, so rendering ours there would stack

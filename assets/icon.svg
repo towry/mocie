@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <!-- Main macOS squircle surface gradient -->
+    <linearGradient id="bg-grad" x1="160" y1="100" x2="864" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="32%" stop-color="#2563EB"/>
+      <stop offset="78%" stop-color="#1E3A8A"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+
+    <!-- Soft top-left glass highlight -->
+    <radialGradient id="top-glow" cx="30%" cy="18%" r="65%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.28"/>
+      <stop offset="55%" stop-color="#93C5FD" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Subtle inner border sheen -->
+    <linearGradient id="border-sheen" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.42"/>
+      <stop offset="45%" stop-color="#FFFFFF" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.22"/>
+    </linearGradient>
+
+    <!-- Emblem white-to-ice gradient -->
+    <linearGradient id="emblem-grad" x1="512" y1="260" x2="512" y2="750" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#DBEAFE"/>
+    </linearGradient>
+
+    <!-- Squircle drop shadow -->
+    <filter id="squircle-shadow" x="-12%" y="-10%" width="124%" height="128%">
+      <feDropShadow dx="0" dy="22" stdDeviation="24" flood-color="#0B1224" flood-opacity="0.34"/>
+    </filter>
+
+    <!-- Emblem drop shadow -->
+    <filter id="emblem-shadow" x="-15%" y="-15%" width="130%" height="135%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#0B1942" flood-opacity="0.36"/>
+    </filter>
+  </defs>
+
+  <!-- macOS Big Sur+ proportioned squircle (824x824 inside 1024x1024) -->
+  <g filter="url(#squircle-shadow)">
+    <rect x="100" y="100" width="824" height="824" rx="186" ry="186" fill="url(#bg-grad)"/>
+    <rect x="100" y="100" width="824" height="824" rx="186" ry="186" fill="url(#top-glow)"/>
+    <rect x="103" y="103" width="818" height="818" rx="183" ry="183" fill="none" stroke="url(#border-sheen)" stroke-width="6"/>
+  </g>
+
+  <!-- Stylized geometric "M" with rising release arrow -->
+  <g filter="url(#emblem-shadow)">
+    <!-- Left and right M legs + center valley -->
+    <path
+      d="M 278 696
+         L 278 364
+         C 278 334 313 318 335 338
+         L 512 496
+         L 689 338
+         C 711 318 746 334 746 364
+         L 746 696"
+      fill="none"
+      stroke="url(#emblem-grad)"
+      stroke-width="76"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+
+    <!-- Upward release chevron rising above the M center -->
+    <path
+      d="M 434 328 L 512 248 L 590 328"
+      fill="none"
+      stroke="#BAE6FD"
+      stroke-width="46"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+  </g>
+</svg>

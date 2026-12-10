@@ -15,6 +15,9 @@ pub struct Config {
     pub schema_version: u32,
     pub users: Vec<JenkinsUser>,
     pub projects: Vec<Project>,
+    /// Last selected user id, persisted so reopening the window restores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_user_id: Option<String>,
     /// Legacy single-user credentials from schema version 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jenkins: Option<JenkinsSettings>,
@@ -320,6 +323,12 @@ impl Config {
                 last_build.result = last_build.result.to_ascii_uppercase();
             }
         }
+
+        if let Some(active_id) = &self.active_user_id
+            && !self.users.iter().any(|user| user.id == *active_id)
+        {
+            self.active_user_id = None;
+        }
     }
 
     pub fn user(&self, id: &str) -> Option<&JenkinsUser> {
@@ -384,6 +393,7 @@ impl Config {
         for user in &mut exported.users {
             user.token.clear();
         }
+        exported.active_user_id = None;
         exported.jenkins = None;
         serde_json::to_string_pretty(&exported).expect("config always serializes")
     }
@@ -666,6 +676,7 @@ mod tests {
                 }),
                 ..Default::default()
             }],
+            active_user_id: Some("u2".into()),
             jenkins: Some(JenkinsSettings {
                 username: "legacy".into(),
                 token: "legacy-secret-token".into(),
@@ -687,6 +698,7 @@ mod tests {
 
         let parsed: Config = serde_json::from_str(&exported).unwrap();
         assert!(parsed.jenkins.is_none());
+        assert!(parsed.active_user_id.is_none());
         assert_eq!(parsed.users.len(), 2);
         assert!(parsed.users.iter().all(|user| user.token.is_empty()));
         assert_eq!(parsed.users[0].username, "alice");
@@ -867,5 +879,18 @@ mod tests {
         // last build or creation time.
         assert_eq!(config.project("ancient").unwrap().recency_ms(), 50);
         assert_eq!(config.project("old-build").unwrap().recency_ms(), 2800);
+    }
+
+    #[test]
+    fn normalize_keeps_valid_active_user_and_clears_missing_one() {
+        let mut config = shareable_config();
+        config.jenkins = None;
+        config.active_user_id = Some("u2".into());
+        config.normalize();
+        assert_eq!(config.active_user_id.as_deref(), Some("u2"));
+
+        config.active_user_id = Some("deleted-user".into());
+        config.normalize();
+        assert!(config.active_user_id.is_none());
     }
 }
