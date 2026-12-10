@@ -43,7 +43,7 @@ fn mocie_window_options(cx: &App) -> WindowOptions {
     options
 }
 
-struct MainWindow(Option<(AnyWindowHandle, Entity<app::MocieApp>)>);
+struct MainWindow(Option<(AnyWindowHandle, WeakEntity<app::MocieApp>)>);
 
 impl Global for MainWindow {}
 
@@ -66,7 +66,9 @@ fn open_mocie_window(cx: &mut App, show_about: bool) {
             return;
         };
         cx.update(|cx| {
-            cx.set_global(MainWindow(Some((handle, view.clone()))));
+            // Keep only a weak handle so closing the window drops `MocieApp`
+            // and cancels any in-flight background polling tasks immediately.
+            cx.set_global(MainWindow(Some((handle, view.downgrade()))));
             if show_about {
                 let _ = handle.update(cx, |_, window, cx| {
                     view.update(cx, |this, cx| this.open_about(window, cx));
@@ -102,7 +104,8 @@ fn main() {
         });
         cx.on_action(|_: &app::ShowAboutAction, cx| {
             let existing = cx.try_global::<MainWindow>().and_then(|w| w.0.clone());
-            if let Some((handle, view)) = existing
+            if let Some((handle, weak_view)) = existing
+                && let Some(view) = weak_view.upgrade()
                 && handle
                     .update(cx, |_, window, cx| {
                         window.activate_window();

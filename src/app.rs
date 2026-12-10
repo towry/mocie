@@ -142,6 +142,9 @@ struct FinishedBuild {
 
 /// Upper bound for the in-memory console log shown in the publish panel;
 /// older output is dropped from the front (the full log stays in Jenkins).
+const POLL_INTERVAL: Duration = Duration::from_secs(10);
+const MAX_POLL_DURATION: Duration = Duration::from_secs(30 * 60);
+
 const MAX_LOG_BYTES: usize = 512 * 1024;
 
 fn append_log_text(existing: &str, chunk: &str) -> String {
@@ -1235,8 +1238,22 @@ impl MocieApp {
 
             let mut state = PollState::new(queue_url);
             let mut consecutive_errors = 0_u32;
+            let poll_started_at = Instant::now();
 
             loop {
+                if poll_started_at.elapsed() >= MAX_POLL_DURATION {
+                    let _ = this.update(cx, |this, cx| {
+                        this.finish_publish(
+                            &task_id,
+                            PublishPhase::Failure,
+                            "已超过 30 分钟最大轮询时间，停止自动跟踪；请打开 Jenkins 页面查看后续状态".to_string(),
+                            None,
+                            cx,
+                        );
+                    });
+                    break;
+                }
+
                 let mut call_state = state.clone();
                 let call_user = username.clone();
                 let call_token = token.clone();
@@ -1341,7 +1358,7 @@ impl MocieApp {
                     }
                 }
 
-                cx.background_executor().timer(Duration::from_secs(2)).await;
+                cx.background_executor().timer(POLL_INTERVAL).await;
             }
         });
 
