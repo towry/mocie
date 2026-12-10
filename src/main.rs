@@ -31,36 +31,58 @@ fn apply_ui_font(cx: &mut App) {
     });
 }
 
+fn mocie_window_options(cx: &App) -> WindowOptions {
+    let mut options = WindowOptions {
+        window_bounds: Some(WindowBounds::centered(None, size(px(1160.), px(780.)), cx)),
+        window_min_size: Some(size(px(760.), px(560.))),
+        ..TitleBar::window_options()
+    };
+    if let Some(titlebar) = options.titlebar.as_mut() {
+        titlebar.title = Some("Mocie".into());
+    }
+    options
+}
+
+fn open_mocie_window(cx: &mut App) {
+    let config_path = store::config_path();
+    let loaded = store::load(&config_path);
+    open_window(mocie_window_options(cx), cx, move |window, cx| {
+        cx.new(|cx| {
+            app::MocieApp::new(
+                loaded.config,
+                config_path.clone(),
+                loaded.warning,
+                window,
+                cx,
+            )
+        })
+    })
+    .detach_and_log_err(cx);
+}
+
 fn main() {
     let application = application().with_assets(Assets);
+
+    // Closing the only window leaves the app resident (the default
+    // quit mode is explicit on macOS); clicking the Dock icon then
+    // fires reopen, which opens a fresh window from the saved
+    // config instead of doing nothing.
+    application.on_reopen(|cx| {
+        if cx.windows().is_empty() {
+            open_mocie_window(cx);
+        }
+    });
 
     application.run(move |cx| {
         init(cx);
         apply_ui_font(cx);
 
-        let config_path = store::config_path();
-        let loaded = store::load(&config_path);
+        cx.set_menus(vec![Menu::new("Mocie").items(vec![
+            MenuItem::action("关于 Mocie", app::ShowAboutAction),
+            MenuItem::separator(),
+            MenuItem::action("退出 Mocie", app::QuitAppAction),
+        ])]);
 
-        let mut options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(None, size(px(1160.), px(780.)), cx)),
-            window_min_size: Some(size(px(760.), px(560.))),
-            ..TitleBar::window_options()
-        };
-        if let Some(titlebar) = options.titlebar.as_mut() {
-            titlebar.title = Some("Mocie".into());
-        }
-
-        open_window(options, cx, move |window, cx| {
-            cx.new(|cx| {
-                app::MocieApp::new(
-                    loaded.config,
-                    config_path.clone(),
-                    loaded.warning,
-                    window,
-                    cx,
-                )
-            })
-        })
-        .detach_and_log_err(cx);
+        open_mocie_window(cx);
     });
 }
