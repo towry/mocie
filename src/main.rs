@@ -43,10 +43,14 @@ fn mocie_window_options(cx: &App) -> WindowOptions {
     options
 }
 
-fn open_mocie_window(cx: &mut App) {
+struct MainWindow(Option<(AnyWindowHandle, Entity<app::MocieApp>)>);
+
+impl Global for MainWindow {}
+
+fn open_mocie_window(cx: &mut App, show_about: bool) {
     let config_path = store::config_path();
     let loaded = store::load(&config_path);
-    open_window(mocie_window_options(cx), cx, move |window, cx| {
+    let task = open_window(mocie_window_options(cx), cx, move |window, cx| {
         cx.new(|cx| {
             app::MocieApp::new(
                 loaded.config,
@@ -56,8 +60,21 @@ fn open_mocie_window(cx: &mut App) {
                 cx,
             )
         })
+    });
+    cx.spawn(async move |cx| {
+        let Ok((handle, view)) = task.await else {
+            return;
+        };
+        cx.update(|cx| {
+            cx.set_global(MainWindow(Some((handle, view.clone()))));
+            if show_about {
+                let _ = handle.update(cx, |_, window, cx| {
+                    view.update(cx, |this, cx| this.open_about(window, cx));
+                });
+            }
+        });
     })
-    .detach_and_log_err(cx);
+    .detach();
 }
 
 fn main() {
@@ -69,7 +86,7 @@ fn main() {
     // config instead of doing nothing.
     application.on_reopen(|cx| {
         if cx.windows().is_empty() {
-            open_mocie_window(cx);
+            open_mocie_window(cx, false);
         }
     });
 
@@ -77,12 +94,35 @@ fn main() {
         init(cx);
         apply_ui_font(cx);
 
+        // Register app-menu actions globally so macOS menu validation
+        // (`is_action_available`) keeps them enabled regardless of
+        // which element — or whether any window — is focused.
+        cx.on_action(|_: &app::QuitAppAction, cx| {
+            cx.quit();
+        });
+        cx.on_action(|_: &app::ShowAboutAction, cx| {
+            let existing = cx.try_global::<MainWindow>().and_then(|w| w.0.clone());
+            if let Some((handle, view)) = existing
+                && handle
+                    .update(cx, |_, window, cx| {
+                        window.activate_window();
+                        view.update(cx, |this, cx| this.open_about(window, cx));
+                    })
+                    .is_ok()
+            {
+                return;
+            }
+            open_mocie_window(cx, true);
+        });
+        #[cfg(target_os = "macos")]
+        cx.bind_keys([KeyBinding::new("cmd-q", app::QuitAppAction, None)]);
+
         cx.set_menus(vec![Menu::new("Mocie").items(vec![
             MenuItem::action("关于 Mocie", app::ShowAboutAction),
             MenuItem::separator(),
             MenuItem::action("退出 Mocie", app::QuitAppAction),
         ])]);
 
-        open_mocie_window(cx);
+        open_mocie_window(cx, false);
     });
 }
